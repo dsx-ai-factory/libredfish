@@ -1128,11 +1128,12 @@ impl Bmc {
             });
         }
 
-        let url = format!(
-            "Managers/{}/HostInterfaces/{}",
-            self.s.manager_id(),
-            host_interface_ids[0]
-        );
+        self.get_host_interface_enabled(&host_interface_ids[0])
+            .await
+    }
+
+    async fn get_host_interface_enabled(&self, iface_id: &str) -> Result<bool, RedfishError> {
+        let url = format!("Managers/{}/HostInterfaces/{iface_id}", self.s.manager_id());
         let (_, body): (_, HashMap<String, serde_json::Value>) = self.s.client.get(&url).await?;
         let key = "InterfaceEnabled";
         body.get(key)
@@ -1164,8 +1165,14 @@ impl Bmc {
         iface_id: &str,
         target: EnabledDisabled,
     ) -> Result<(), RedfishError> {
+        let desired = target == EnabledDisabled::Enabled;
+        // Supermicro BMCs reject a no-op PATCH disabling an already-disabled HostInterface
+        // with HTTP 400 (Base.1.10.GeneralError).
+        if self.get_host_interface_enabled(iface_id).await? == desired {
+            return Ok(());
+        }
         let url = format!("Managers/{}/HostInterfaces/{iface_id}", self.s.manager_id());
-        let body = HashMap::from([("InterfaceEnabled", target == EnabledDisabled::Enabled)]);
+        let body = HashMap::from([("InterfaceEnabled", desired)]);
         self.s.client.patch(&url, body).await.map(|_status_code| ())
     }
 
