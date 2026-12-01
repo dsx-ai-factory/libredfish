@@ -38,11 +38,12 @@ use crate::{
         sel::{LogEntry, LogEntryCollection},
         service_root::RedfishVendor,
         update_service::ComponentType,
-        BootOption, InvalidValueError, OnOff,
+        BootOption, InvalidValueError, ODataId, OnOff,
     },
     standard::RedfishStandard,
-    BiosProfileType, Boot, EnabledDisabled, JobState, MachineSetupDiff, MachineSetupStatus,
-    PowerState, Redfish, RedfishError, RoleId, Status, StatusInternal, SystemPowerControl,
+    BiosProfileType, Boot, BossController, EnabledDisabled, JobState, MachineSetupDiff,
+    MachineSetupStatus, PowerState, Redfish, RedfishError, RoleId, Status, StatusInternal,
+    SystemPowerControl,
 };
 
 const UEFI_PASSWORD_NAME: &str = "SetupPassword";
@@ -86,6 +87,13 @@ fn boot_option_name_matches(expected: &str, actual: &str) -> bool {
         || actual
             .strip_prefix(expected)
             .is_some_and(|suffix| suffix.starts_with(" - "))
+}
+
+/// The drive references reported by a Dell storage controller.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BossControllerStorage {
+    drives: Option<Vec<ODataId>>,
 }
 
 fn boot_order_settings_payload(boot_option_id: &str) -> Value {
@@ -901,7 +909,7 @@ impl Redfish for Bmc {
 
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+    ) -> crate::RedfishFuture<'a, Result<Option<BossController>, RedfishError>> {
         Box::pin(async move { self.get_boss_controller().await })
     }
 
@@ -2100,7 +2108,7 @@ impl Bmc {
         Ok(nic_slot)
     }
 
-    async fn get_boss_controller(&self) -> Result<Option<String>, RedfishError> {
+    async fn get_boss_controller(&self) -> Result<Option<BossController>, RedfishError> {
         let url = "Systems/System.Embedded.1/Storage";
         let (_status_code, storage_collection): (_, StorageCollection) =
             self.s.client.get(url).await?;
@@ -2117,7 +2125,14 @@ impl Bmc {
                             )),
                         }
                     })?;
-                return Ok(Some(boss_controller_id.to_string()));
+                let controller_url =
+                    format!("Systems/System.Embedded.1/Storage/{boss_controller_id}");
+                let (_status_code, storage): (_, BossControllerStorage) =
+                    self.s.client.get(&controller_url).await?;
+                return Ok(Some(BossController {
+                    id: boss_controller_id.to_string(),
+                    drives: storage.drives,
+                }));
             }
         }
 
@@ -2343,10 +2358,12 @@ impl std::fmt::Display for XmlPcdata<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_option_name_matches, boot_order_settings_payload, nw_dev_func_matches, Bmc, XmlPcdata,
+        boot_option_name_matches, boot_order_settings_payload, nw_dev_func_matches, Bmc,
+        BossControllerStorage, XmlPcdata,
     };
     use crate::model::network_device_function::{Ethernet, NetworkDeviceFunction};
     use crate::{BootInterfaceRef, Endpoint, RedfishClientPool};
+    use serde_json::{json, Value};
     use std::collections::HashMap;
 
     fn ndf_with(id: Option<&str>, mac: Option<&str>) -> NetworkDeviceFunction {
@@ -2454,6 +2471,36 @@ mod tests {
             .expect("pair should use its interface ID without querying the empty endpoint");
 
         assert_eq!(got, "NIC.Slot.40-1-1");
+    }
+
+    /// Checks that Dell controller parsing preserves reported and unknown drive counts.
+    #[test]
+    fn boss_controller_storage_preserves_drive_count() {
+        let cases = [
+            // A populated list preserves every reported drive.
+            (
+                "drives present",
+                json!({
+                    "Drives": [
+                        {"@odata.id": "/redfish/v1/Drives/drive-1"},
+                        {"@odata.id": "/redfish/v1/Drives/drive-2"},
+                    ],
+                }),
+                Some(2),
+            ),
+            // An explicit empty list remains distinguishable from an unknown list.
+            ("drives empty", json!({"Drives": []}), Some(0)),
+            // An omitted list is represented as unknown.
+            ("drives missing", json!({}), None),
+            // A null list follows the same unknown-data contract as omission.
+            ("drives null", json!({"Drives": Value::Null}), None),
+        ];
+
+        for (name, body, expected) in cases {
+            let storage: BossControllerStorage =
+                serde_json::from_value(body).expect("controller response should deserialize");
+            assert_eq!(storage.drives.as_ref().map(Vec::len), expected, "{name}");
+        }
     }
 
     #[test]

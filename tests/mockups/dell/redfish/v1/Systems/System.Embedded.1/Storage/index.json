@@ -12,8 +12,11 @@
         },
         {
             "@odata.id": "/redfish/v1/Systems/System.Embedded.1/Storage/AHCI.Embedded.2-1"
+        },
+        {
+            "@odata.id": "/redfish/v1/Systems/System.Embedded.1/Storage/BOSS.SL.16-1"
         }
     ],
-    "Members@odata.count": 3,
+    "Members@odata.count": 4,
     "Name": "Storage Collection"
 }

@@ -1196,7 +1196,7 @@ impl Redfish for Bmc {
 
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+    ) -> crate::RedfishFuture<'a, Result<Option<crate::BossController>, RedfishError>> {
         Box::pin(async move { self.s.get_boss_controller().await })
     }
 
