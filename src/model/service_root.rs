@@ -117,6 +117,10 @@ impl ServiceRoot {
     }
 
     pub fn vendor(&self) -> Option<RedfishVendor> {
+        if self.product.as_deref() == Some("VR NVL72") {
+            return Some(RedfishVendor::VeraRubin);
+        }
+
         let v = self.vendor_string().unwrap_or("Unknown".to_string());
         Some(match v.to_lowercase().as_str() {
             "ami" => RedfishVendor::AMI,
@@ -132,7 +136,6 @@ impl ServiceRoot {
             }
             "nvidia" => match self.product.as_deref() {
                 Some("P3809") => RedfishVendor::P3809, // could be gh200 compute or nvswitch
-                Some("VR NVL72") => RedfishVendor::VeraRubin,
                 Some("GB200 NVL") | Some("GB BMC") => RedfishVendor::NvidiaGBx00,
                 _ => RedfishVendor::NvidiaDpu,
             },
@@ -204,14 +207,20 @@ mod test {
     }
 
     #[test]
-    fn test_nvidia_vera_rubin_service_root() {
-        let result = ServiceRoot {
-            vendor: Some("NVIDIA".to_string()),
-            product: Some("VR NVL72".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(result.vendor().unwrap(), RedfishVendor::VeraRubin);
-        assert!(result.is_vera_rubin());
+    fn test_vera_rubin_product_takes_precedence_over_vendor() {
+        for vendor in ["NVIDIA", "Wistron Corporation", "Dell"] {
+            let result = ServiceRoot {
+                vendor: Some(vendor.to_string()),
+                product: Some("VR NVL72".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                result.vendor().unwrap(),
+                RedfishVendor::VeraRubin,
+                "{vendor}"
+            );
+            assert!(result.is_vera_rubin(), "{vendor}");
+        }
     }
 
     #[test]
