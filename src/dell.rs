@@ -88,6 +88,15 @@ fn boot_option_name_matches(expected: &str, actual: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with(" - "))
 }
 
+/// Decides whether a BMC explicitly reports no drives; missing or null drive
+/// lists are unknown so their existing discovery behavior is preserved.
+fn explicitly_reports_no_drives(drives: Option<&Value>) -> bool {
+    matches!(
+        drives,
+        Some(Value::Array(drives)) if drives.is_empty()
+    )
+}
+
 fn boot_order_settings_payload(boot_option_id: &str) -> Value {
     serde_json::json!({
         "@Redfish.SettingsApplyTime": {"ApplyTime": "OnReset"},
@@ -2117,6 +2126,14 @@ impl Bmc {
                             )),
                         }
                     })?;
+                let drives = match self.get_storage_drives(boss_controller_id).await {
+                    Ok(drives) => Some(drives),
+                    Err(RedfishError::MissingKey { key, .. }) if key == "Drives" => None,
+                    Err(error) => return Err(error),
+                };
+                if explicitly_reports_no_drives(drives.as_ref()) {
+                    return Ok(None);
+                }
                 return Ok(Some(boss_controller_id.to_string()));
             }
         }
@@ -2343,10 +2360,12 @@ impl std::fmt::Display for XmlPcdata<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_option_name_matches, boot_order_settings_payload, nw_dev_func_matches, Bmc, XmlPcdata,
+        boot_option_name_matches, boot_order_settings_payload, explicitly_reports_no_drives,
+        nw_dev_func_matches, Bmc, XmlPcdata,
     };
     use crate::model::network_device_function::{Ethernet, NetworkDeviceFunction};
     use crate::{BootInterfaceRef, Endpoint, RedfishClientPool};
+    use serde_json::Value;
     use std::collections::HashMap;
 
     fn ndf_with(id: Option<&str>, mac: Option<&str>) -> NetworkDeviceFunction {
@@ -2454,6 +2473,33 @@ mod tests {
             .expect("pair should use its interface ID without querying the empty endpoint");
 
         assert_eq!(got, "NIC.Slot.40-1-1");
+    }
+
+    /// Checks that only an explicitly empty drive array suppresses BOSS discovery.
+    #[test]
+    fn explicitly_reported_boss_drives_are_classified() {
+        let cases = [
+            // A populated list protects normal BOSS discovery.
+            (
+                "drives present",
+                Some(serde_json::json!(["drive-1", "drive-2"])),
+                false,
+            ),
+            // An explicit empty list protects cleanup for a BOSS controller with no drives.
+            ("drives empty", Some(serde_json::json!([])), true),
+            // An omitted list protects existing behavior for unknown drive data.
+            ("drives missing", None, false),
+            // A null list protects existing behavior for unknown drive data.
+            ("drives null", Some(Value::Null), false),
+        ];
+
+        for (name, drives, expected) in cases {
+            assert_eq!(
+                explicitly_reports_no_drives(drives.as_ref()),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]

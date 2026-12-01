@@ -611,6 +611,8 @@ async fn run_integration_test(
     if vendor_dir == "dell" {
         // we're testing against static files, so these don't change
         assert!(redfish.lockdown_status().await?.is_fully_disabled());
+        // An empty drive list protects cleanup for a BOSS controller with no drives.
+        assert_eq!(redfish.get_boss_controller().await?, None);
     }
 
     if vendor_dir != "nvidia_gh200"

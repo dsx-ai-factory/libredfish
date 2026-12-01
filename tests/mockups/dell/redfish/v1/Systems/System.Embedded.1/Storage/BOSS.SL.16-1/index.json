@@ -1,0 +1,18 @@
+{
+    "@odata.context": "/redfish/v1/$metadata#Storage.Storage",
+    "@odata.id": "/redfish/v1/Systems/System.Embedded.1/Storage/BOSS.SL.16-1",
+    "@odata.type": "#Storage.v1_10_1.Storage",
+    "Description": "Generic BOSS controller without drives",
+    "Drives": [],
+    "Drives@odata.count": 0,
+    "Id": "BOSS.SL.16-1",
+    "Name": "Generic BOSS controller",
+    "Status": {
+        "Health": "OK",
+        "HealthRollup": "OK",
+        "State": "Enabled"
+    },
+    "Volumes": {
+        "@odata.id": "/redfish/v1/Systems/System.Embedded.1/Storage/BOSS.SL.16-1/Volumes"
+    }
+}

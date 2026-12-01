@@ -970,6 +970,10 @@ pub trait Redfish: Send + Sync + 'static {
     }
 
     // Only applicable to Dells
+    /// Returns the Dell BOSS controller id.
+    ///
+    /// A controller that explicitly reports an empty `Drives` list is returned as
+    /// `None`; a missing or null `Drives` value does not change the result.
     fn get_boss_controller<'a>(
         &'a self,
     ) -> RedfishFuture<'a, Result<Option<String>, RedfishError>> {
