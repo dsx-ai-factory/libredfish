@@ -970,13 +970,13 @@ pub trait Redfish: Send + Sync + 'static {
     }
 
     // Only applicable to Dells
-    /// Returns the Dell BOSS controller id.
+    /// Returns the Dell BOSS controller and its reported drives.
     ///
-    /// A controller that explicitly reports an empty `Drives` list is returned as
-    /// `None`; a missing or null `Drives` value does not change the result.
+    /// `drives` is `Some` when the controller reports a `Drives` list, including
+    /// an empty list, and `None` when `Drives` is missing or null.
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+    ) -> RedfishFuture<'a, Result<Option<BossController>, RedfishError>> {
         <standard::RedfishStandard as Redfish>::get_boss_controller(self.std_redfish())
     }
 
@@ -1145,6 +1145,15 @@ pub trait Redfish: Send + Sync + 'static {
     ) -> RedfishFuture<'a, Result<(), RedfishError>> {
         <standard::RedfishStandard as Redfish>::set_ntp_servers(self.std_redfish(), servers)
     }
+}
+
+/// A Dell BOSS storage controller and the drives it reports.
+#[derive(Debug, Clone)]
+pub struct BossController {
+    /// The controller identifier used by Dell storage operations.
+    pub id: String,
+    /// The reported drives, or `None` when `Drives` is missing or null.
+    pub drives: Option<Vec<model::ODataId>>,
 }
 
 /// Model and Name from a Vera-Rubin CX NIC chassis (`Chassis/CX_{index}`).

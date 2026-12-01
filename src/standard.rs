@@ -1250,7 +1250,7 @@ impl Redfish for RedfishStandard {
 
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+    ) -> crate::RedfishFuture<'a, Result<Option<crate::BossController>, RedfishError>> {
         Box::pin(async move { Ok(None) })
     }
 
