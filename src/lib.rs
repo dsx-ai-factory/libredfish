@@ -1106,6 +1106,50 @@ pub trait Redfish: Send + Sync + 'static {
         )
     }
 
+    /// Does `SystemPowerControl::ForceRestart` keep the DPUs in the host
+    /// powered? A platform that returns `false` must support `Some` in
+    /// `set_boot_order_dpu_first_with_disk` and `is_boot_order_setup_with_disk`.
+    fn is_force_restart_warm<'a>(&'a self) -> RedfishFuture<'a, Result<bool, RedfishError>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    /// `set_boot_order_dpu_first`, which also stages disk boot on
+    /// (`Some(true)`) or off (`Some(false)`) for the next reset. `None` leaves
+    /// disk boot alone. `Some` returns `RedfishError::NotSupported` on a
+    /// platform that cannot change it.
+    fn set_boot_order_dpu_first_with_disk<'a>(
+        &'a self,
+        boot_interface: BootInterfaceRef<'a>,
+        enable_disk_boot: Option<bool>,
+    ) -> RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+        match enable_disk_boot {
+            None => self.set_boot_order_dpu_first(boot_interface),
+            Some(_) => Box::pin(async {
+                Err(RedfishError::NotSupported(
+                    "set_boot_order_dpu_first_with_disk".to_string(),
+                ))
+            }),
+        }
+    }
+
+    /// `is_boot_order_setup`, which with `Some` also requires disk boot to
+    /// be in the given state now. `None` does not check disk boot. `Some`
+    /// returns `RedfishError::NotSupported` on a platform that cannot change it.
+    fn is_boot_order_setup_with_disk<'a>(
+        &'a self,
+        boot_interface: BootInterfaceRef<'a>,
+        enable_disk_boot: Option<bool>,
+    ) -> RedfishFuture<'a, Result<bool, RedfishError>> {
+        match enable_disk_boot {
+            None => self.is_boot_order_setup(boot_interface),
+            Some(_) => Box::pin(async {
+                Err(RedfishError::NotSupported(
+                    "is_boot_order_setup_with_disk".to_string(),
+                ))
+            }),
+        }
+    }
+
     /// Returns info about component integrity
     fn get_component_integrities<'a>(
         &'a self,
@@ -1802,6 +1846,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(redfish.are_onboard_nics_enabled().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn disk_boot_is_unsupported_by_default() {
+        let pool = RedfishClientPool::builder().build().unwrap();
+        let redfish = DefaultDelegatingRedfish {
+            standard: *pool.create_standard_client(Endpoint::default()).unwrap(),
+        };
+        let nic = BootInterfaceRef::InterfaceId("NIC.Slot.7-1-1");
+        assert!(redfish.is_force_restart_warm().await.unwrap());
+        assert!(matches!(
+            redfish
+                .set_boot_order_dpu_first_with_disk(nic, Some(false))
+                .await,
+            Err(RedfishError::NotSupported(_))
+        ));
+        assert!(matches!(
+            redfish.is_boot_order_setup_with_disk(nic, Some(true)).await,
+            Err(RedfishError::NotSupported(_))
+        ));
     }
 
     #[test]
