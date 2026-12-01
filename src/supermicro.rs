@@ -1128,11 +1128,12 @@ impl Bmc {
             });
         }
 
-        let url = format!(
-            "Managers/{}/HostInterfaces/{}",
-            self.s.manager_id(),
-            host_interface_ids[0]
-        );
+        self.get_host_interface_enabled(&host_interface_ids[0])
+            .await
+    }
+
+    async fn get_host_interface_enabled(&self, iface_id: &str) -> Result<bool, RedfishError> {
+        let url = format!("Managers/{}/HostInterfaces/{iface_id}", self.s.manager_id());
         let (_, body): (_, HashMap<String, serde_json::Value>) = self.s.client.get(&url).await?;
         let key = "InterfaceEnabled";
         body.get(key)
@@ -1164,8 +1165,13 @@ impl Bmc {
         iface_id: &str,
         target: EnabledDisabled,
     ) -> Result<(), RedfishError> {
+        let current_enabled = self.get_host_interface_enabled(iface_id).await?;
+        // Supermicro BMCs reject a no-op PATCH disabling an already-disabled HostInterface
+        // with HTTP 400 (Base.1.10.GeneralError).
+        let Some(body) = host_interface_patch_body(current_enabled, target) else {
+            return Ok(());
+        };
         let url = format!("Managers/{}/HostInterfaces/{iface_id}", self.s.manager_id());
-        let body = HashMap::from([("InterfaceEnabled", target == EnabledDisabled::Enabled)]);
         self.s.client.patch(&url, body).await.map(|_status_code| ())
     }
 
@@ -1451,6 +1457,14 @@ impl UpdateParameters {
             oem,
         }
     }
+}
+
+fn host_interface_patch_body(
+    current_enabled: bool,
+    target: EnabledDisabled,
+) -> Option<HashMap<&'static str, bool>> {
+    let desired = target == EnabledDisabled::Enabled;
+    (current_enabled != desired).then(|| HashMap::from([("InterfaceEnabled", desired)]))
 }
 
 #[cfg(test)]
@@ -1938,6 +1952,21 @@ mod tests {
                 select_ac_power_cycle_request(&system, info.as_ref()),
                 expected,
                 "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_interface_patch_body_skips_matching_state_and_patches_differing_state() {
+        for (current, target, expected) in [
+            (false, EnabledDisabled::Disabled, None),
+            (true, EnabledDisabled::Enabled, None),
+            (true, EnabledDisabled::Disabled, Some(false)),
+            (false, EnabledDisabled::Enabled, Some(true)),
+        ] {
+            assert_eq!(
+                host_interface_patch_body(current, target),
+                expected.map(|enabled| HashMap::from([("InterfaceEnabled", enabled)]))
             );
         }
     }
