@@ -96,6 +96,25 @@ struct BossControllerStorage {
     drives: Option<Vec<ODataId>>,
 }
 
+/// Summarizes a BOSS detail-read failure without logging request or response data.
+fn boss_controller_read_error_text(error: &RedfishError) -> String {
+    match error {
+        RedfishError::NetworkError { source, .. } if source.is_timeout() => {
+            "network timeout".to_string()
+        }
+        RedfishError::NetworkError { .. } => "network error".to_string(),
+        RedfishError::HTTPErrorCode { status_code, .. } => {
+            format!("HTTP {}", status_code.as_u16())
+        }
+        RedfishError::JsonDeserializeError { .. } => "response deserialization failed".to_string(),
+        RedfishError::NoContent => "empty response body".to_string(),
+        RedfishError::UnnecessaryOperation => "HTTP 409".to_string(),
+        RedfishError::PasswordChangeRequired { .. } => "password change required".to_string(),
+        RedfishError::InvalidValue { .. } => "invalid value".to_string(),
+        _ => "unexpected Redfish error".to_string(),
+    }
+}
+
 fn boot_order_settings_payload(boot_option_id: &str) -> Value {
     serde_json::json!({
         "@Redfish.SettingsApplyTime": {"ApplyTime": "OnReset"},
@@ -2127,11 +2146,27 @@ impl Bmc {
                     })?;
                 let controller_url =
                     format!("Systems/System.Embedded.1/Storage/{boss_controller_id}");
-                let (_status_code, storage): (_, BossControllerStorage) =
-                    self.s.client.get(&controller_url).await?;
+                let drives = match self
+                    .s
+                    .client
+                    .get::<BossControllerStorage>(&controller_url)
+                    .await
+                {
+                    Ok((_status_code, storage)) => storage.drives,
+                    Err(error) => {
+                        let error_text = boss_controller_read_error_text(&error);
+                        tracing::warn!(
+                            bmc_ip = %self.s.client.host(),
+                            boss_controller_id = %boss_controller_id,
+                            error = %error_text,
+                            "Could not read Dell BOSS controller details; returning unknown drives"
+                        );
+                        None
+                    }
+                };
                 return Ok(Some(BossController {
                     id: boss_controller_id.to_string(),
-                    drives: storage.drives,
+                    drives,
                 }));
             }
         }
@@ -2364,7 +2399,118 @@ mod tests {
     use crate::model::network_device_function::{Ethernet, NetworkDeviceFunction};
     use crate::{BootInterfaceRef, Endpoint, RedfishClientPool};
     use serde_json::{json, Value};
-    use std::collections::HashMap;
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use tokio_rustls::{rustls, TlsAcceptor};
+
+    const BOSS_DETAIL_READ_FAILURE: &str = "controller read fails";
+
+    /// Starts a scripted TLS peer so the real Dell path can recover from a failed detail read.
+    async fn boss_controller_client() -> (Bmc, JoinHandle<()>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("controller read fails: TLS peer must bind");
+        let port = listener
+            .local_addr()
+            .expect("controller read fails: TLS peer must have a local address")
+            .port();
+        let cert = CertificateDer::from_pem_slice(include_bytes!("../tests/cert.pem"))
+            .expect("controller read fails: test certificate must parse");
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!("../tests/key.pem"))
+            .expect("controller read fails: test key must parse");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("controller read fails: TLS protocol versions must be available")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("controller read fails: TLS test identity must be valid");
+        let tls = TlsAcceptor::from(Arc::new(config));
+        let responses = [
+            (
+                "GET /redfish/v1/Systems/System.Embedded.1/Storage HTTP/1.1",
+                200,
+                r##"{"@odata.context":"/redfish/v1/$metadata#StorageCollection.StorageCollection","@odata.id":"/redfish/v1/Systems/System.Embedded.1/Storage","@odata.type":"#StorageCollection.StorageCollection","Members":[{"@odata.id":"/redfish/v1/Systems/System.Embedded.1/Storage/BOSS.Test.1"}],"Name":"Storage Collection"}"##,
+            ),
+            (
+                "GET /redfish/v1/Systems/System.Embedded.1/Storage/BOSS.Test.1 HTTP/1.1",
+                503,
+                r#"{"error":"placeholder controller read failure"}"#,
+            ),
+        ];
+        let server = tokio::spawn(async move {
+            for (expected_request, status, body) in responses {
+                let (stream, _) = listener
+                    .accept()
+                    .await
+                    .expect("controller read fails: TLS peer must accept request");
+                let mut stream = tls
+                    .accept(stream)
+                    .await
+                    .expect("controller read fails: TLS handshake must succeed");
+                let mut request = Vec::new();
+                loop {
+                    let mut buffer = [0; 4096];
+                    let count = stream
+                        .read(&mut buffer)
+                        .await
+                        .expect("controller read fails: TLS peer must read request");
+                    assert_ne!(
+                        count, 0,
+                        "controller read fails: request ended before headers"
+                    );
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                assert_eq!(
+                    request.lines().next(),
+                    Some(expected_request),
+                    "controller read fails: unexpected request"
+                );
+
+                let headers = format!(
+                    "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream
+                    .write_all(headers.as_bytes())
+                    .await
+                    .expect("controller read fails: TLS peer must write headers");
+                stream
+                    .write_all(body.as_bytes())
+                    .await
+                    .expect("controller read fails: TLS peer must write body");
+                stream
+                    .shutdown()
+                    .await
+                    .expect("controller read fails: TLS peer must close response");
+            }
+        });
+        let pool = RedfishClientPool::builder()
+            .danger_accept_invalid_certs()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .expect("controller read fails: client pool must build");
+        let standard = pool
+            .create_standard_client(Endpoint {
+                host: std::net::Ipv4Addr::LOCALHOST.to_string(),
+                port: Some(port),
+                ..Default::default()
+            })
+            .expect("controller read fails: standard client must build");
+
+        (
+            Bmc::new(*standard).expect("controller read fails: Dell client must build"),
+            server,
+        )
+    }
 
     fn ndf_with(id: Option<&str>, mac: Option<&str>) -> NetworkDeviceFunction {
         NetworkDeviceFunction {
@@ -2501,6 +2647,31 @@ mod tests {
                 serde_json::from_value(body).expect("controller response should deserialize");
             assert_eq!(storage.drives.as_ref().map(Vec::len), expected, "{name}");
         }
+    }
+
+    /// Verifies that a failed detail read does not discard the collection-derived BOSS ID.
+    #[tokio::test]
+    async fn boss_controller_keeps_id_when_detail_read_fails() {
+        let case = BOSS_DETAIL_READ_FAILURE;
+
+        // The collection succeeds, while the BOSS detail resource returns an error.
+        let (bmc, server) = boss_controller_client().await;
+        let controller = bmc
+            .get_boss_controller()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: detail error was returned: {error}"))
+            .unwrap_or_else(|| panic!("{case}: collection controller was discarded"));
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: expected requests did not finish"))
+            .unwrap_or_else(|error| panic!("{case}: scripted TLS peer failed: {error}"));
+
+        // Recovery preserves the known ID and marks the unavailable drives as unknown.
+        assert_eq!(controller.id, "BOSS.Test.1", "{case}: controller ID");
+        assert!(
+            controller.drives.is_none(),
+            "{case}: drives must be unknown"
+        );
     }
 
     #[test]

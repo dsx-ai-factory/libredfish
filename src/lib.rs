@@ -973,7 +973,8 @@ pub trait Redfish: Send + Sync + 'static {
     /// Returns the Dell BOSS controller and its reported drives.
     ///
     /// `drives` is `Some` when the controller reports a `Drives` list, including
-    /// an empty list, and `None` when `Drives` is missing or null.
+    /// an empty list, and `None` when `Drives` is missing or null or when the
+    /// controller detail resource cannot be read.
     fn get_boss_controller<'a>(
         &'a self,
     ) -> RedfishFuture<'a, Result<Option<BossController>, RedfishError>> {
@@ -1152,7 +1153,8 @@ pub trait Redfish: Send + Sync + 'static {
 pub struct BossController {
     /// The controller identifier used by Dell storage operations.
     pub id: String,
-    /// The reported drives, or `None` when `Drives` is missing or null.
+    /// The reported drives, or `None` when `Drives` is missing or null or when
+    /// the controller detail resource cannot be read.
     pub drives: Option<Vec<model::ODataId>>,
 }
 
