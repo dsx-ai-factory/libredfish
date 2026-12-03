@@ -522,10 +522,24 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
             .await?
     );
 
-    // The OCP port's label omits its MAC. Its IPv6 HTTP and PXE options
-    // differ by the URI node in their UEFI device paths.
+    // The OCP port's label omits its MAC; iLO identifies the HTTP entry by its path.
     let ocp = libredfish::BootInterfaceRef::InterfaceId("1");
     let v6 = libredfish::HttpBootFamily::Ipv6;
+    // Keep the captured, typed OCP path as a control for the read and write.
+    redfish.set_http_boot_first(ocp, v6).await?;
+    assert!(redfish.is_http_boot_first(ocp, v6).await?);
+    // The setter and status share a lookup; check the HTTP reference itself.
+    let typed_order = redfish.get_system().await?.boot.boot_order;
+    assert_eq!(typed_order.first().map(String::as_str), Some("Boot0025"));
+    // Drop only the interface type from captured BootOptions/27. Read it
+    // back so a no-op fixture PATCH cannot pass using the original spelling.
+    let resource = "Systems/1/BootOptions/27";
+    let path = "PciRoot(0x1)/Pci(0x1,0x3)/Pci(0x0,0x0)/MAC(507C6F11F2A6)/IPv6(0000:0000:0000:0000:0000:0000:0000:0000)/Uri()";
+    client
+        .patch(resource, serde_json::json!({"UefiDevicePath": path}))
+        .await?;
+    let (_, served): (_, serde_json::Value) = client.get(resource).await?;
+    assert_eq!(served["UefiDevicePath"], path);
     // Only promotion of the marked order triggers the mock's POST response.
     let busy = ["post-test-marker", "Boot0025"];
     client
