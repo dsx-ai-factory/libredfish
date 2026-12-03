@@ -554,6 +554,15 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
             serde_json::json!({"Boot":{"BootOrder":ipv6_order}}),
         )
         .await?;
+    // Both instances target the same OCP port. This reference is eligible for
+    // promotion even though it is not first in the restored order.
+    let composite = format!("{path},{path}");
+    client
+        .patch(resource, serde_json::json!({"UefiDevicePath": composite}))
+        .await?;
+    // The old single path also qualifies, so prove which fixture the setter will see.
+    let (_, served): (_, serde_json::Value) = client.get(resource).await?;
+    assert_eq!(served["UefiDevicePath"], composite);
     redfish.set_http_boot_first(ocp, v6).await?;
     assert_eq!(
         redfish
@@ -566,9 +575,22 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
         Some("Boot0025")
     );
     assert!(redfish.is_http_boot_first(ocp, v6).await?);
+    // The reference is first, but no longer identifies only the requested NIC.
+    let mixed = format!("{path},MAC(020000000002)/IPv4(0.0.0.0)");
+    client
+        .patch(resource, serde_json::json!({"UefiDevicePath": mixed}))
+        .await?;
+    assert!(!redfish.is_http_boot_first(ocp, v6).await?);
+    // Start the setter with a different reference first, so a mistaken write
+    // would change the order we read back.
     redfish.set_boot_order_dpu_first(nic).await?;
     let mut restored = redfish.get_system().await?.boot.boot_order;
     assert_eq!(restored.first().map(String::as_str), Some("Boot002B"));
+    assert!(matches!(
+        redfish.set_http_boot_first(ocp, v6).await,
+        Err(libredfish::RedfishError::MissingBootOption(_))
+    ));
+    assert_eq!(redfish.get_system().await?.boot.boot_order, restored);
     restored.sort();
     let mut original = ipv4_order;
     original.sort();

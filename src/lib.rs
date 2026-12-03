@@ -943,9 +943,10 @@ pub trait Redfish: Send + Sync + 'static {
         }
     }
 
-    /// On HPE, false means the requested option is absent or not first. The IPv4
-    /// default retains [`Self::is_boot_order_setup`] semantics; unsupported IPv6
-    /// returns [`RedfishError::NotSupported`].
+    /// On HPE, false means no eligible option was found or it is not first. A
+    /// device path mixing HTTP boot with another NIC, family or PXE is ineligible.
+    /// The IPv4 default retains [`Self::is_boot_order_setup`] semantics;
+    /// unsupported IPv6 returns [`RedfishError::NotSupported`].
     fn is_http_boot_first<'a>(
         &'a self,
         boot_interface: BootInterfaceRef<'a>,
@@ -1363,39 +1364,100 @@ impl std::fmt::Display for HttpBootFamily {
 }
 
 impl HttpBootFamily {
-    /// A UEFI HTTP option ends with the requested IP node and a URI; PXE has no
-    /// URI. The MAC must match in full, with or without its optional
-    /// interface type. Split before the URI, whose URL may contain slashes.
+    /// Redfish selects the whole reference. Each instance must identify one NIC
+    /// by its complete MAC and end with the requested IP node, optional DNS and URI.
     fn matches_device_path(self, path: &str, compact_mac: &str) -> bool {
-        let Some((network, uri)) = path.split_once("/Uri(") else {
-            return false;
-        };
-        // A comma after a device node starts another device-path instance.
-        // Never take a MAC from one instance and an IP/URI from another.
-        if network.contains("),") {
-            return false;
-        }
         let ip_node = match self {
-            Self::Ipv4 => "IPv4(",
-            Self::Ipv6 => "IPv6(",
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
         };
-        // UEFI HTTP Boot can insert a DNS node between the IP node and a
-        // hostname URI. Only skip that node; other protocols are not HTTP.
-        let mut nodes = network.rsplit('/');
-        let address = match nodes.next() {
-            Some(node) if node.starts_with("Dns(") && node.ends_with(')') => nodes.next(),
-            other => other,
-        };
-        uri.ends_with(')')
-            && address.is_some_and(|node| node.starts_with(ip_node) && node.ends_with(')'))
-            && network.split('/').any(|node| {
-                node.strip_prefix("MAC(")
-                    .and_then(|node| node.strip_suffix(')'))
-                    // UEFI text may omit the interface type after the address.
-                    .and_then(|fields| fields.split(',').next())
-                    .is_some_and(|mac| mac.eq_ignore_ascii_case(compact_mac))
-            })
+        let mut path = path;
+        let mut after_uri = false;
+        loop {
+            let mut mac_matches = false;
+            // Never use the previous instance's MAC or IP as evidence for this one.
+            let (mut penultimate, mut previous) = ("", "");
+            path = path.strip_prefix('/').unwrap_or(path);
+            loop {
+                let Some((name, fields, rest)) = take_uefi_node(path, after_uri) else {
+                    return false;
+                };
+                if name == "MAC" {
+                    // The optional interface type follows the complete MAC address.
+                    let mac = fields.split_once(',').map_or(fields, |(mac, _)| mac);
+                    if !mac.eq_ignore_ascii_case(compact_mac) {
+                        return false;
+                    }
+                    mac_matches = true;
+                }
+                if let Some(next) = rest.strip_prefix('/') {
+                    if name == "Uri" {
+                        return false;
+                    }
+                    (penultimate, previous) = (previous, name);
+                    path = next;
+                    continue;
+                }
+                // A hostname URI may have a DNS node between the IP and URI nodes.
+                let address = if previous == "Dns" {
+                    penultimate
+                } else {
+                    previous
+                };
+                if !mac_matches || name != "Uri" || address != ip_node {
+                    return false;
+                }
+                if rest.is_empty() {
+                    return true;
+                }
+                let Some(next_instance) = rest.strip_prefix(',') else {
+                    return false;
+                };
+                path = next_instance;
+                after_uri = true;
+                break;
+            }
+        }
     }
+}
+
+/// Split a text node into its name, arguments and remaining path. A slash
+/// separates nodes; a comma separates instances.
+fn take_uefi_node(path: &str, after_uri: bool) -> Option<(&str, &str, &str)> {
+    let (name, fields) = path.split_once('(')?;
+    if name.is_empty() || name.contains(['/', ',', ')']) {
+        return None;
+    }
+    // EDK II prints URI bytes verbatim. URL parentheses need not balance, so
+    // never let one hide a possible node or instance separator. A literal
+    // `),` or `)/` in a URL needs percent-encoding to distinguish it from one.
+    if name == "Uri" {
+        return fields.match_indices(')').find_map(|(end, _)| {
+            let rest = &fields[end + 1..];
+            (rest.is_empty() || rest.starts_with([',', '/'])).then_some((
+                name,
+                &fields[..end],
+                rest,
+            ))
+        });
+    }
+    let mut depth = 0usize;
+    for (i, byte) in fields.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some((name, &fields[..i], &fields[i + 1..])),
+            // Never swallow an instance boundary. After a URI, this apparent
+            // vendor node could be URL text and a slash could start a real node.
+            b')' if fields[i + 1..].starts_with(',')
+                || (after_uri && fields[i + 1..].starts_with('/')) =>
+            {
+                return None
+            }
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// How a caller identifies a boot interface to [`Redfish::machine_setup`]
@@ -1610,6 +1672,78 @@ mod tests {
                 !HttpBootFamily::Ipv6.matches_device_path(invalid, mac),
                 "{invalid}"
             );
+        }
+    }
+
+    /// BootOrder selects one reference, not an individual path inside it.
+    #[test]
+    fn http_boot_requires_every_device_path_instance_to_match() {
+        let family = HttpBootFamily::Ipv6;
+        let mac = "020000000001";
+        let http = "MAC(020000000001,0x1)/IPv6(::)/Uri()";
+        let pxe = "MAC(020000000002)/IPv4(0.0.0.0)";
+        let other_port = "MAC(020000000002)/IPv6(::)/Uri()";
+        let other_family = "MAC(020000000001)/IPv4(0.0.0.0)/Uri()";
+        let same_port_pxe = "MAC(020000000001)/IPv6(::)";
+        // EDK II prints URI bytes verbatim, even when URL parentheses are unpaired.
+        let open = "MAC(020000000001)/IPv6(::)/Uri(http://boot.example/a()";
+        let other_close = "MAC(020000000002)/IPv6(::)/Uri(http://boot.example/b))";
+        // A node-like string in a URL must not absorb a foreign instance and
+        // then resume parsing at a matching MAC inside the foreign URL.
+        let node_like_url = "MAC(020000000001)/IPv6(::)/Uri(http://h/(a),VenMsg(()";
+        let foreign_url =
+            "MAC(020000000002)/IPv6(::)/Uri(http://h/b))/MAC(020000000001)/IPv6(::)/Uri()";
+        // A slash can also start a real node inside what looks like a vendor argument.
+        let nonterminal_uri = format!("{node_like_url}/{foreign_url}");
+        let hostname = "/MAC(020000000001)/IPv6(::)/Dns(::1)/Uri(http://boot.example/a,b/(c).efi)";
+        let cases: &[(&[&str], bool)] = &[
+            // Different URIs still describe HTTP boot on the same port and family.
+            (&[open], true),
+            (&["MAC(020000000001)/IPv6(::)/Uri(http://h/b))"], true),
+            (&[http, hostname, open], true),
+            // The encoded right parenthesis cannot introduce another instance.
+            (
+                &["MAC(020000000001)/IPv6(::)/Uri(http://h/(a%29,b/c)"],
+                true,
+            ),
+            (&["MAC(020000000001)/IPv6(::)/Uri(http://h/(a),b/c)"], false),
+            // Opposite unpaired characters must not hide the second NIC inside the first URL.
+            (&[open, other_close], false),
+            (&[other_close, open], false),
+            (&[node_like_url, foreign_url], false),
+            (&[foreign_url, node_like_url], false),
+            (&[&nonterminal_uri], false),
+            // Before any URI, a slash inside a vendor argument is not ambiguous URL text.
+            (&["VenMsg((x)/y)/MAC(020000000001)/IPv6(::)/Uri()"], true),
+            // Neither order allows libredfish to select just the HTTP instance.
+            (&[http, pxe], false),
+            (&[pxe, http], false),
+            (&[http, same_port_pxe], false),
+            (&[same_port_pxe, http], false),
+            // A later instance cannot borrow the first instance's MAC.
+            (&[http, "IPv6(::)/Uri()"], false),
+            // A URI is terminal, not a prefix before another network protocol.
+            (
+                &["MAC(020000000001)/IPv4(0.0.0.0)/Uri()/IPv6(::)/Uri()"],
+                false,
+            ),
+            (&["MAC(020000000001)/IPv6(::)/iSCSI(target)"], false),
+            // Conflicting MAC nodes do not identify one port.
+            (
+                &["MAC(020000000002)/MAC(020000000001)/IPv6(::)/Uri()"],
+                false,
+            ),
+            // The protocol alone does not identify the requested NIC or family.
+            (&[http, other_port, http], false),
+            (&[http, other_family], false),
+            // An empty instance cannot establish a boot target.
+            (&[http, ""], false),
+            // A URI inside an unfinished node is not a separate HTTP instance.
+            (&[http, "VenMsg(MAC(020000000001)/IPv6(::)/Uri()"], false),
+        ];
+        for &(paths, expected) in cases {
+            let path = paths.join(",");
+            assert_eq!(family.matches_device_path(&path, mac), expected, "{path}");
         }
     }
 
