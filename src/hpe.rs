@@ -30,7 +30,6 @@ use crate::{
         chassis::NetworkAdapter,
         oem::hpe::{self, BootDevices},
         sel::{LogEntry, LogEntryCollection},
-        service_root::RedfishVendor,
         storage::{self},
         Slot, SystemStatus,
     },
@@ -38,8 +37,8 @@ use crate::{
     standard::RedfishStandard,
     BiosProfileType, Boot, Deserialize,
     EnabledDisabled::{self, Disabled, Enabled},
-    MachineSetupDiff, MachineSetupStatus, OData, ODataId, PCIeDevice, PowerState, Redfish,
-    RedfishError, Serialize, Status, StatusInternal, SystemPowerControl,
+    HttpBootFamily, MachineSetupDiff, MachineSetupStatus, OData, ODataId, PCIeDevice, PowerState,
+    Redfish, RedfishError, Serialize, Status, StatusInternal, SystemPowerControl,
 };
 
 // The following is specific for the HPE machine since the HPE redfish
@@ -79,6 +78,13 @@ pub struct HpePCIeDevice {
 pub struct Bmc {
     s: RedfishStandard,
 }
+
+// The IPv6-only policy removes IPv4 boot entries. Auto keeps both families
+// available, while Automatic lets the selected IPv6 NIC use DHCPv6.
+const IPV6_BOOT_ENVIRONMENT: [(&str, &str); 2] = [
+    ("PrebootNetworkEnvPolicy", "Auto"),
+    ("Ipv6ConfigPolicy", "Automatic"),
+];
 
 impl Bmc {
     pub fn new(s: RedfishStandard) -> Result<Bmc, RedfishError> {
@@ -168,23 +174,39 @@ impl Redfish for Bmc {
 
     fn machine_setup<'a>(
         &'a self,
+        boot_interface: Option<crate::BootInterfaceRef<'a>>,
+        bios_profiles: &'a crate::BiosProfileVendor,
+        selected_profile: BiosProfileType,
+        oem_manager_profiles: &'a crate::BiosProfileVendor,
+    ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+        self.machine_setup_for_http_boot(
+            boot_interface,
+            bios_profiles,
+            selected_profile,
+            oem_manager_profiles,
+            HttpBootFamily::Ipv4,
+        )
+    }
+
+    fn machine_setup_for_http_boot<'a>(
+        &'a self,
         _boot_interface: Option<crate::BootInterfaceRef<'a>>,
-        _bios_profiles: &'a HashMap<
-            RedfishVendor,
-            HashMap<String, HashMap<BiosProfileType, HashMap<String, serde_json::Value>>>,
-        >,
+        _bios_profiles: &'a crate::BiosProfileVendor,
         _selected_profile: BiosProfileType,
-        _oem_manager_profiles: &'a HashMap<
-            RedfishVendor,
-            HashMap<String, HashMap<BiosProfileType, HashMap<String, serde_json::Value>>>,
-        >,
+        _oem_manager_profiles: &'a crate::BiosProfileVendor,
+        family: HttpBootFamily,
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
             self.setup_serial_console().await?;
             self.clear_tpm().await?;
             self.set_virt_enable().await?;
-            self.set_uefi_nic_boot().await?;
-            self.set_boot_order(BootDevices::Pxe).await?;
+            self.set_uefi_nic_boot(family).await?;
+            // The legacy category reorder may put another port's IPv4 PXE
+            // option first. IPv6 preparation must leave the persistent order
+            // alone until the requested NIC's HTTP option can be selected.
+            if family == HttpBootFamily::Ipv4 {
+                self.set_boot_order(BootDevices::Pxe).await?;
+            }
             Ok(None)
         })
     }
@@ -203,11 +225,14 @@ impl Redfish for Bmc {
             let boot_interface_mac = resolved_mac.as_deref();
 
             // Check BIOS and BMC attributes
-            let mut diffs = self.diff_bios_bmc_attr().await?;
+            // This legacy aggregate has no family input. IPv6 callers check
+            // active BIOS and order separately, after the commissioning reboot.
+            let mut diffs = self.diff_bios_bmc_attr(HttpBootFamily::Ipv4).await?;
 
             if let Some(mac) = boot_interface_mac {
-                let (expected, actual) =
-                    self.get_expected_and_actual_first_boot_option(mac).await?;
+                let (expected, actual) = self
+                    .get_expected_and_actual_first_boot_option(mac, HttpBootFamily::Ipv4)
+                    .await?;
                 if expected.is_none() || expected != actual {
                     diffs.push(MachineSetupDiff {
                         key: "boot_first".to_string(),
@@ -611,26 +636,26 @@ impl Redfish for Bmc {
         &'a self,
         boot_interface: crate::BootInterfaceRef<'a>,
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move {
-            let mac = crate::resolve_boot_interface_mac(self, boot_interface)
-                .await?
-                .to_uppercase();
+        self.set_http_boot_first(boot_interface, HttpBootFamily::Ipv4)
+    }
 
-            let all = self.get_boot_options().await?;
-            let mut boot_ref = None;
-            for b in all.members {
-                let id = b.odata_id_get()?;
-                let opt = self.get_boot_option(id).await?;
-                let opt_name = opt.display_name.to_uppercase();
-                if opt_name.contains("HTTP") && opt_name.contains("IPV4") && opt_name.contains(&mac)
-                {
-                    boot_ref = Some(opt.boot_option_reference);
-                    break;
-                }
-            }
-            let Some(boot_ref) = boot_ref else {
-                return Err(RedfishError::MissingBootOption(format!("HTTP IPv4 {mac}")));
-            };
+    fn supports_ipv6_http_boot_order(&self) -> bool {
+        true
+    }
+
+    fn set_http_boot_first<'a>(
+        &'a self,
+        boot_interface: crate::BootInterfaceRef<'a>,
+        family: HttpBootFamily,
+    ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+        Box::pin(async move {
+            let mac = crate::resolve_boot_interface_mac(self, boot_interface).await?;
+            let boot_ref = self
+                .http_boot_reference(&mac, family)
+                .await?
+                .ok_or_else(|| {
+                    RedfishError::MissingBootOption(format!("HTTP {family} {}", mac.to_uppercase()))
+                })?;
 
             match self.set_first_boot(&boot_ref).await {
                 Err(RedfishError::HTTPErrorCode {
@@ -668,19 +693,37 @@ impl Redfish for Bmc {
         &'a self,
         boot_interface: crate::BootInterfaceRef<'a>,
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
+        self.is_http_boot_first(boot_interface, HttpBootFamily::Ipv4)
+    }
+
+    fn is_http_boot_first<'a>(
+        &'a self,
+        boot_interface: crate::BootInterfaceRef<'a>,
+        family: HttpBootFamily,
+    ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
         Box::pin(async move {
             let mac = crate::resolve_boot_interface_mac(self, boot_interface).await?;
-            let (expected, actual) = self.get_expected_and_actual_first_boot_option(&mac).await?;
+            let (expected, actual) = self
+                .get_expected_and_actual_first_boot_option(&mac, family)
+                .await?;
             Ok(expected.is_some() && expected == actual)
         })
     }
 
     fn is_bios_setup<'a>(
         &'a self,
+        boot_interface: Option<crate::BootInterfaceRef<'a>>,
+    ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
+        self.is_bios_setup_for_http_boot(boot_interface, HttpBootFamily::Ipv4)
+    }
+
+    fn is_bios_setup_for_http_boot<'a>(
+        &'a self,
         _boot_interface: Option<crate::BootInterfaceRef<'a>>,
+        family: HttpBootFamily,
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
         Box::pin(async move {
-            let diffs = self.diff_bios_bmc_attr().await?;
+            let diffs = self.diff_bios_bmc_attr(family).await?;
             Ok(diffs.is_empty())
         })
     }
@@ -715,7 +758,10 @@ impl Redfish for Bmc {
 
 impl Bmc {
     /// Check BIOS and BMC attributes and return differences
-    async fn diff_bios_bmc_attr(&self) -> Result<Vec<MachineSetupDiff>, RedfishError> {
+    async fn diff_bios_bmc_attr(
+        &self,
+        family: HttpBootFamily,
+    ) -> Result<Vec<MachineSetupDiff>, RedfishError> {
         let mut diffs = vec![];
 
         let sc = self.serial_console_status().await?;
@@ -738,7 +784,22 @@ impl Bmc {
             });
         }
 
-        let (dhcpv4, http_support) = self.get_uefi_nic_boot().await?;
+        let bios = self.s.bios_attributes().await?;
+        let (dhcpv4, http_support) = Self::parse_uefi_nic_boot(&bios)?;
+        if family == HttpBootFamily::Ipv6 {
+            for (key, expected) in IPV6_BOOT_ENVIRONMENT {
+                // An unreported policy is not evidence that IPv6 is ready.
+                // Keep the status false; a later firmware read may expose it.
+                let actual = bios.get(key).and_then(|v| v.as_str());
+                if actual != Some(expected) {
+                    diffs.push(MachineSetupDiff {
+                        key: key.to_string(),
+                        expected: expected.to_string(),
+                        actual: actual.unwrap_or("Not provided").to_string(),
+                    });
+                }
+            }
+        }
         if dhcpv4 != EnabledDisabled::Enabled {
             diffs.push(MachineSetupDiff {
                 key: "Dhcpv4".to_string(),
@@ -959,25 +1020,29 @@ impl Bmc {
         })
     }
 
-    async fn set_uefi_nic_boot(&self) -> Result<(), RedfishError> {
-        let uefi_nic_boot = hpe::UefiHttpAttributes {
-            dhcpv4: Enabled,
-            http_support: "Auto".to_string(),
-        };
-        let set_uefi_nic_boot = hpe::SetUefiHttpAttributes {
-            attributes: uefi_nic_boot,
-        };
+    async fn set_uefi_nic_boot(&self, family: HttpBootFamily) -> Result<(), RedfishError> {
+        // Keep the legacy IPv4 DHCP setting in both profiles so that switching
+        // back to IPv4 does not require another BIOS change.
+        let mut payload = serde_json::json!(hpe::SetUefiHttpAttributes {
+            attributes: hpe::UefiHttpAttributes {
+                dhcpv4: Enabled,
+                http_support: "Auto".into()
+            }
+        });
+        if family == HttpBootFamily::Ipv6 {
+            for (key, value) in IPV6_BOOT_ENVIRONMENT {
+                payload["Attributes"][key] = Value::from(value);
+            }
+        }
         let url = format!("Systems/{}/Bios/settings/", self.s.system_id());
         self.s
             .client
-            .patch(&url, set_uefi_nic_boot)
+            .patch(&url, payload)
             .await
             .map(|_status_code| ())
     }
 
-    async fn get_uefi_nic_boot(&self) -> Result<(EnabledDisabled, String), RedfishError> {
-        let bios = self.s.bios_attributes().await?;
-
+    fn parse_uefi_nic_boot(bios: &Value) -> Result<(EnabledDisabled, String), RedfishError> {
         let dhcpv4 = bios
             .get("Dhcpv4")
             .and_then(|v| v.as_str())
@@ -1139,25 +1204,54 @@ impl Bmc {
     async fn get_expected_and_actual_first_boot_option(
         &self,
         boot_interface_mac: &str,
+        family: HttpBootFamily,
     ) -> Result<(Option<String>, Option<String>), RedfishError> {
-        let mac = boot_interface_mac.to_string().to_uppercase();
+        let expected = self.http_boot_reference(boot_interface_mac, family).await?;
+        let actual = self.get_system().await?.boot.boot_order.into_iter().next();
+        Ok((expected, actual))
+    }
 
+    // iLO lists PXE and HTTP on the same port for each family. The status check
+    // and write must agree on the same reference, not just find the right MAC.
+    async fn http_boot_reference(
+        &self,
+        boot_interface_mac: &str,
+        family: HttpBootFamily,
+    ) -> Result<Option<String>, RedfishError> {
+        let Ok(mac) = boot_interface_mac.parse::<mac_address::MacAddress>() else {
+            return Ok(None);
+        };
+        let mac = mac.to_string();
+        let compact_mac = mac.replace(':', "");
+        let label_family = match family {
+            HttpBootFamily::Ipv4 => "IPv4",
+            HttpBootFamily::Ipv6 => "IPv6",
+        };
         let all = self.get_boot_options().await?;
-        let mut expected_first_boot_option = None;
         for b in all.members {
             let id = b.odata_id_get()?;
             let opt = self.get_boot_option(id).await?;
-            let opt_name = opt.display_name.to_uppercase();
-            if opt_name.contains("HTTP") && opt_name.contains("IPV4") && opt_name.contains(&mac) {
-                expected_first_boot_option = Some(opt.boot_option_reference);
-                break;
+            if opt.boot_option_enabled == Some(false) {
+                continue;
+            }
+            // OCP display names need not include a MAC. Trust a supplied path;
+            // never let a misleading label override a PXE or different-port path.
+            let matches =
+                if let Some(path) = opt.uefi_device_path.as_deref().filter(|p| !p.is_empty()) {
+                    family.matches_device_path(path, &compact_mac)
+                } else {
+                    let mut words = opt
+                        .display_name
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != ':');
+                    words.clone().any(|w| w.eq_ignore_ascii_case("HTTP"))
+                        && words.clone().any(|w| w.eq_ignore_ascii_case(label_family))
+                        && words.any(|w| w.eq_ignore_ascii_case(&mac))
+                };
+            if matches {
+                return Ok(Some(opt.boot_option_reference));
             }
         }
-
-        let order = self.get_system().await?.boot.boot_order;
-        let actual_first_boot_option = order.first().cloned();
-
-        Ok((expected_first_boot_option, actual_first_boot_option))
+        Ok(None)
     }
 
     // move hpe specific code here

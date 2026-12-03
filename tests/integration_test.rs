@@ -20,10 +20,9 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
-/// Test against a mockup of BMC. A mockup is a directory of JSON files mirrored from a real BMC>
-/// This makes for very good test for GET (e.g. get_power_state) calls, but is only a basic test
-/// for POST/PATCH. For those the mockup server checks the path exists but doesn't check the body
-/// values, and always returns '204 No Content'.
+/// Exercise Redfish against captured BMC resources. The mock merges ordinary PATCH
+/// requests in memory and can return canned vendor responses. It does not validate
+/// firmware settings or simulate applying pending BIOS changes on reboot.
 ///
 /// See tests/mockup/README for details.
 use std::{
@@ -420,6 +419,168 @@ fn run_mockup_server(vendor_dir: &'static str, port: &'static str) -> anyhow::Re
     Ok(mockup_server)
 }
 
+/// Verify HPE's pending and active BIOS boundaries and the exact persistent
+/// HTTP target; a mock PATCH response alone proves neither.
+async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Result<()> {
+    // Read back the mock system's selected reference independently of
+    // the library's own status check.
+    assert!(redfish.supports_ipv6_http_boot_order());
+    let nic = libredfish::BootInterfaceRef::Mac("b8:3f:d2:d7:f7:4a".parse()?);
+    // Seed the pending BIOS with the opposite policy. Reading it back avoids
+    // mistaking the mock's factory defaults for a successful setup write.
+    let client = &redfish.std_redfish().client;
+    let settings = "Systems/1/Bios/settings/";
+    let oem_order = "Systems/1/Bios/oem/hpe/boot/settings/";
+    let (_, oem_before): (_, serde_json::Value) = client.get(oem_order).await?;
+    client
+        .patch(
+            settings,
+            serde_json::json!({"Attributes":{
+                "PrebootNetworkEnvPolicy":"IPv4", "Ipv6ConfigPolicy":"Manual",
+                "Dhcpv4":"Disabled", "HttpSupport":"Disabled"
+            }}),
+        )
+        .await?;
+    let profiles = HashMap::new();
+    redfish
+        .machine_setup_for_http_boot(
+            Some(nic),
+            &profiles,
+            BiosProfileType::Performance,
+            &profiles,
+            libredfish::HttpBootFamily::Ipv6,
+        )
+        .await?;
+    let (_, staged): (_, serde_json::Value) = client.get(settings).await?;
+    assert_eq!(staged["Attributes"]["PrebootNetworkEnvPolicy"], "Auto");
+    assert_eq!(staged["Attributes"]["Ipv6ConfigPolicy"], "Automatic");
+    assert_eq!(staged["Attributes"]["Dhcpv4"], "Enabled");
+    assert_eq!(staged["Attributes"]["HttpSupport"], "Auto");
+    let (_, oem_after): (_, serde_json::Value) = client.get(oem_order).await?;
+    assert_eq!(
+        oem_after["PersistentBootConfigOrder"],
+        oem_before["PersistentBootConfigOrder"]
+    );
+
+    // Pending settings are already correct. Until both active BIOS keys
+    // converge, a post-reboot poll must not advance provisioning.
+    for (environment, assignment, ready) in [
+        ("IPv4", "Automatic", false),
+        ("Auto", "Manual", false),
+        ("Auto", "Automatic", true),
+    ] {
+        client
+            .patch(
+                "Systems/1/Bios/",
+                serde_json::json!({"Attributes": {
+                    "PrebootNetworkEnvPolicy": environment, "Ipv6ConfigPolicy": assignment
+                }}),
+            )
+            .await?;
+        assert_eq!(
+            redfish
+                .is_bios_setup_for_http_boot(Some(nic), libredfish::HttpBootFamily::Ipv6)
+                .await?,
+            ready,
+            "{environment}/{assignment}"
+        );
+    }
+    redfish.set_boot_order_dpu_first(nic).await?;
+    let ipv4_order = redfish.get_system().await?.boot.boot_order;
+    assert_eq!(ipv4_order.first().map(String::as_str), Some("Boot002B"));
+    assert!(redfish.is_boot_order_setup(nic).await?);
+    assert!(
+        !redfish
+            .is_http_boot_first(nic, libredfish::HttpBootFamily::Ipv6)
+            .await?
+    );
+
+    redfish
+        .set_http_boot_first(nic, libredfish::HttpBootFamily::Ipv6)
+        .await?;
+    let ipv6_order = redfish.get_system().await?.boot.boot_order;
+    assert_eq!(ipv6_order.first().map(String::as_str), Some("Boot002C"));
+    assert!(
+        redfish
+            .is_http_boot_first(nic, libredfish::HttpBootFamily::Ipv6)
+            .await?
+    );
+    assert!(!redfish.is_boot_order_setup(nic).await?);
+
+    // A missing NIC must not select another port's IPv6 HTTP option.
+    let absent = libredfish::BootInterfaceRef::Mac("02:00:00:00:00:01".parse()?);
+    assert!(matches!(
+        redfish
+            .set_http_boot_first(absent, libredfish::HttpBootFamily::Ipv6)
+            .await,
+        Err(libredfish::RedfishError::MissingBootOption(_))
+    ));
+    assert_eq!(redfish.get_system().await?.boot.boot_order, ipv6_order);
+    assert!(
+        !redfish
+            .is_http_boot_first(absent, libredfish::HttpBootFamily::Ipv6)
+            .await?
+    );
+
+    // The OCP port's label omits its MAC. Its IPv6 HTTP and PXE options
+    // differ by the URI node in their UEFI device paths.
+    let ocp = libredfish::BootInterfaceRef::InterfaceId("1");
+    let v6 = libredfish::HttpBootFamily::Ipv6;
+    // Only promotion of the marked order triggers the mock's POST response.
+    let busy = ["post-test-marker", "Boot0025"];
+    client
+        .patch("Systems/1", serde_json::json!({"Boot":{"BootOrder":busy}}))
+        .await?;
+    assert!(redfish.set_http_boot_first(ocp, v6).await?.is_none());
+    assert_eq!(redfish.get_system().await?.boot.boot_order, busy);
+    assert!(!redfish.is_http_boot_first(ocp, v6).await?);
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({"Boot":{"BootOrder":ipv6_order}}),
+        )
+        .await?;
+    redfish.set_http_boot_first(ocp, v6).await?;
+    assert_eq!(
+        redfish
+            .get_system()
+            .await?
+            .boot
+            .boot_order
+            .first()
+            .map(String::as_str),
+        Some("Boot0025")
+    );
+    assert!(redfish.is_http_boot_first(ocp, v6).await?);
+    redfish.set_boot_order_dpu_first(nic).await?;
+    let mut restored = redfish.get_system().await?.boot.boot_order;
+    assert_eq!(restored.first().map(String::as_str), Some("Boot002B"));
+    restored.sort();
+    let mut original = ipv4_order;
+    original.sort();
+    assert_eq!(restored, original);
+
+    // A disabled HTTP entry must not make the same port's PXE option
+    // eligible, even if firmware gives that PXE path an HTTP-looking label.
+    client
+        .patch(
+            "Systems/1/BootOptions/1",
+            serde_json::json!({"BootOptionEnabled": false}),
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1/BootOptions/2",
+            serde_json::json!({"DisplayName": "B8:3F:D2:D7:F7:4A (HTTP(S) IPv6)"}),
+        )
+        .await?;
+    assert!(matches!(
+        redfish.set_http_boot_first(nic, v6).await,
+        Err(libredfish::RedfishError::MissingBootOption(_))
+    ));
+    Ok(())
+}
+
 async fn run_integration_test(
     vendor_dir: &'static str,
     port: &'static str,
@@ -427,6 +588,9 @@ async fn run_integration_test(
     let _mockup_server = match run_mockup_server(vendor_dir, port) {
         // stops on drop
         Ok(x) => x,
+        // The HPE boot contract is verified against these resources; skipping
+        // the mock would report success without exercising the implementation.
+        Err(e) if vendor_dir == "hpe" => return Err(e),
         Err(e) => {
             tracing::info!("Skipping integration tests, env error {e}");
             return Ok(());
@@ -866,6 +1030,8 @@ async fn run_integration_test(
                 ),
             })
             .await?;
+
+        verify_hpe_http_boot(redfish.as_ref()).await?;
     }
 
     // Dell mockups use the patch_response.json side-file mechanism in the
