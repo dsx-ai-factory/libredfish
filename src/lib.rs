@@ -415,7 +415,9 @@ pub trait Redfish: Send + Sync + 'static {
         <standard::RedfishStandard as Redfish>::are_onboard_nics_enabled(self.std_redfish())
     }
 
-    /// Is everything that machine_setup does already done?
+    /// Is everything that [`Self::machine_setup`] checks already done? The
+    /// legacy HPE aggregate checks IPv4. For IPv6, use
+    /// [`Self::is_bios_setup_for_http_boot`] and [`Self::is_http_boot_first`].
     fn machine_setup_status<'a>(
         &'a self,
         boot_interface: Option<BootInterfaceRef<'a>>,
@@ -875,6 +877,88 @@ pub trait Redfish: Send + Sync + 'static {
         )
     }
 
+    /// Whether the backend implements IPv6 HTTP preparation and boot-order selection.
+    /// This is not a probe of this system's firmware, BIOS settings, or NIC.
+    fn supports_ipv6_http_boot_order(&self) -> bool {
+        false
+    }
+
+    /// Commission a machine for HTTP boot. On HPE this stages host-wide settings,
+    /// including a TPM clear: do not use it just to switch the NIC on an in-use host.
+    /// A later failure does not roll back earlier settings. After the provisioning
+    /// reboot enumerates the options, call [`Self::set_http_boot_first`] for the NIC.
+    /// The IPv4 default delegates to the backend's existing [`Self::machine_setup`];
+    /// the IPv6 default returns [`RedfishError::NotSupported`].
+    fn machine_setup_for_http_boot<'a>(
+        &'a self,
+        boot_interface: Option<BootInterfaceRef<'a>>,
+        bios_profiles: &'a BiosProfileVendor,
+        selected_profile: BiosProfileType,
+        oem_manager_profiles: &'a BiosProfileVendor,
+        family: HttpBootFamily,
+    ) -> RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+        match family {
+            HttpBootFamily::Ipv4 => self.machine_setup(
+                boot_interface,
+                bios_profiles,
+                selected_profile,
+                oem_manager_profiles,
+            ),
+            HttpBootFamily::Ipv6 => {
+                Box::pin(async { Err(RedfishError::NotSupported("IPv6 HTTP boot setup".into())) })
+            }
+        }
+    }
+
+    /// HPE checks the active boot-environment settings, not the pending settings or
+    /// the selected NIC. The IPv4 default retains the backend's [`Self::is_bios_setup`]
+    /// semantics; unsupported IPv6 returns [`RedfishError::NotSupported`].
+    fn is_bios_setup_for_http_boot<'a>(
+        &'a self,
+        boot_interface: Option<BootInterfaceRef<'a>>,
+        family: HttpBootFamily,
+    ) -> RedfishFuture<'a, Result<bool, RedfishError>> {
+        match family {
+            HttpBootFamily::Ipv4 => self.is_bios_setup(boot_interface),
+            HttpBootFamily::Ipv6 => {
+                Box::pin(async { Err(RedfishError::NotSupported("IPv6 HTTP boot setup".into())) })
+            }
+        }
+    }
+
+    /// Request that the selected NIC's HTTP option come first. HPE can return
+    /// success without changing the order during POST: check [`Self::is_http_boot_first`]
+    /// and retry once POST has finished. The IPv4 default delegates to the backend's
+    /// existing order setter; unsupported IPv6 returns [`RedfishError::NotSupported`].
+    fn set_http_boot_first<'a>(
+        &'a self,
+        boot_interface: BootInterfaceRef<'a>,
+        family: HttpBootFamily,
+    ) -> RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+        match family {
+            HttpBootFamily::Ipv4 => self.set_boot_order_dpu_first(boot_interface),
+            HttpBootFamily::Ipv6 => {
+                Box::pin(async { Err(RedfishError::NotSupported("IPv6 HTTP boot order".into())) })
+            }
+        }
+    }
+
+    /// On HPE, false means the requested option is absent or not first. The IPv4
+    /// default retains [`Self::is_boot_order_setup`] semantics; unsupported IPv6
+    /// returns [`RedfishError::NotSupported`].
+    fn is_http_boot_first<'a>(
+        &'a self,
+        boot_interface: BootInterfaceRef<'a>,
+        family: HttpBootFamily,
+    ) -> RedfishFuture<'a, Result<bool, RedfishError>> {
+        match family {
+            HttpBootFamily::Ipv4 => self.is_boot_order_setup(boot_interface),
+            HttpBootFamily::Ipv6 => {
+                Box::pin(async { Err(RedfishError::NotSupported("IPv6 HTTP boot order".into())) })
+            }
+        }
+    }
+
     fn clear_uefi_password<'a>(
         &'a self,
         current_uefi_password: &'a str,
@@ -1260,6 +1344,51 @@ impl Status {
     }
 }
 
+/// The address family of a NIC's UEFI HTTP boot option, not the BMC's Redfish address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpBootFamily {
+    Ipv4,
+    Ipv6,
+}
+
+impl std::fmt::Display for HttpBootFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
+        })
+    }
+}
+
+impl HttpBootFamily {
+    /// A UEFI HTTP option ends with the requested IP node and a URI; PXE has no
+    /// URI. Split before the URI, whose own URL may contain slashes.
+    fn matches_device_path(self, path: &str, compact_mac: &str) -> bool {
+        let Some((network, uri)) = path.split_once("/Uri(") else {
+            return false;
+        };
+        let ip_node = match self {
+            Self::Ipv4 => "IPv4(",
+            Self::Ipv6 => "IPv6(",
+        };
+        // UEFI HTTP Boot can insert a DNS node between the IP node and a
+        // hostname URI. Only skip that node; other protocols are not HTTP.
+        let mut nodes = network.rsplit('/');
+        let address = match nodes.next() {
+            Some(node) if node.starts_with("Dns(") && node.ends_with(')') => nodes.next(),
+            other => other,
+        };
+        uri.ends_with(')')
+            && address.is_some_and(|node| node.starts_with(ip_node) && node.ends_with(')'))
+            && network.split('/').any(|node| {
+                node.strip_prefix("MAC(")
+                    .and_then(|node| node.strip_suffix(')'))
+                    .and_then(|node| node.split_once(','))
+                    .is_some_and(|(address, _)| address.eq_ignore_ascii_case(compact_mac))
+            })
+    }
+}
+
 /// How a caller identifies a boot interface to [`Redfish::machine_setup`]
 /// and supporting query methods.
 #[derive(Debug, Clone, Copy)]
@@ -1443,9 +1572,57 @@ mod tests {
     }
 
     #[test]
+    fn dns_does_not_change_the_http_boot_address_family() {
+        // A hostname URI can carry DNS information even though the NIC and
+        // transport family are still determined by the MAC and IP nodes.
+        let path =
+            "MAC(020000000001,0x1)/IPv6(::)/Dns(2001:db8::53)/Uri(http://boot.example/image)";
+        assert!(HttpBootFamily::Ipv6.matches_device_path(path, "020000000001"));
+        assert!(!HttpBootFamily::Ipv4.matches_device_path(path, "020000000001"));
+    }
+
+    #[test]
     fn redfish_implementation_only_requires_standard_redfish() {
         fn assert_redfish<T: Redfish>() {}
         assert_redfish::<DefaultDelegatingRedfish>();
+    }
+
+    #[tokio::test]
+    async fn unsupported_backends_reject_ipv6_without_contacting_a_bmc() {
+        let pool = RedfishClientPool::builder().build().unwrap();
+        let redfish = DefaultDelegatingRedfish {
+            standard: *pool.create_standard_client(Endpoint::default()).unwrap(),
+        };
+        let target = BootInterfaceRef::InterfaceId("unreachable");
+        let profiles = BiosProfileVendor::new();
+        let family = HttpBootFamily::Ipv6;
+        assert!(!redfish.supports_ipv6_http_boot_order());
+        assert!(matches!(
+            redfish
+                .machine_setup_for_http_boot(
+                    Some(target),
+                    &profiles,
+                    BiosProfileType::Performance,
+                    &profiles,
+                    family
+                )
+                .await,
+            Err(RedfishError::NotSupported(_))
+        ));
+        assert!(matches!(
+            redfish
+                .is_bios_setup_for_http_boot(Some(target), family)
+                .await,
+            Err(RedfishError::NotSupported(_))
+        ));
+        assert!(matches!(
+            redfish.set_http_boot_first(target, family).await,
+            Err(RedfishError::NotSupported(_))
+        ));
+        assert!(matches!(
+            redfish.is_http_boot_first(target, family).await,
+            Err(RedfishError::NotSupported(_))
+        ));
     }
 
     #[tokio::test]

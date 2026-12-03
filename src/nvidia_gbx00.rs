@@ -140,22 +140,7 @@ fn matches_http_ipv4_boot_option(option: &BootOption, boot_interface_mac: &str) 
         .as_deref()
         .filter(|path| !path.is_empty())
     {
-        // HTTP boot has an IPv4 node followed by a URI node; PXE has no URI.
-        // Split before the URI so slashes in an explicit URL do not split nodes.
-        let Some((network_path, uri)) = path.split_once("/Uri(") else {
-            return false;
-        };
-        let ipv4 = network_path
-            .rsplit('/')
-            .next()
-            .is_some_and(|node| node.starts_with("IPv4(") && node.ends_with(')'));
-        let matching_mac = network_path.split('/').any(|node| {
-            node.strip_prefix("MAC(")
-                .and_then(|node| node.strip_suffix(')'))
-                .and_then(|node| node.split_once(','))
-                .is_some_and(|(address, _)| address.eq_ignore_ascii_case(&mac))
-        });
-        return ipv4 && uri.ends_with(')') && matching_mac;
+        return crate::HttpBootFamily::Ipv4.matches_device_path(path, &mac);
     }
 
     // Older firmware may omit the device path; retain its exact name format.
@@ -1312,7 +1297,7 @@ mod tests {
             (
                 "explicit boot URL",
                 NEW_HTTP_NAME,
-                Some("MAC(020000000001,0x1)/IPv4(0.0.0.0)/Uri(http://boot.example.test/ipxe.efi)"),
+                Some("MAC(020000000001,0x1)/IPv4(0.0.0.0)/Dns(192.0.2.53)/Uri(http://boot.example.test/ipxe.efi)"),
                 BOOT_MAC,
             ),
             ("new firmware", NEW_HTTP_NAME, Some(HTTP_PATH), BOOT_MAC),
