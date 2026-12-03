@@ -567,20 +567,25 @@ impl Redfish for Bmc {
             if let Some(mac) = boot_interface_mac {
                 let (expected, actual) =
                     self.get_expected_and_actual_first_boot_option(mac).await?;
-                if expected.is_none()
-                    || expected.as_ref().map(|b| &b.boot_option_reference)
-                        != actual.as_ref().map(|b| &b.boot_option_reference)
-                {
+                if !boot_order_has_expected_first(expected.as_ref(), actual.as_ref()) {
                     let describe = |option: Option<BootOption>| {
                         option.map_or_else(
                             || "Not found".to_string(),
                             |b| format!("{} ({})", b.boot_option_reference, b.display_name),
                         )
                     };
+                    let actual_disabled = actual
+                        .as_ref()
+                        .is_some_and(|b| b.boot_option_enabled == Some(false));
+                    let mut actual_description = describe(actual);
+                    // The option can already be first while disabled, so say so.
+                    if actual_disabled {
+                        actual_description.push_str(", disabled");
+                    }
                     diffs.push(MachineSetupDiff {
                         key: "boot_first".to_string(),
                         expected: describe(expected),
-                        actual: describe(actual),
+                        actual: actual_description,
                     });
                 }
             }
