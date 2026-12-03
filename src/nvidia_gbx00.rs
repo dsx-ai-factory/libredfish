@@ -1301,6 +1301,13 @@ mod tests {
                 BOOT_MAC,
             ),
             ("new firmware", NEW_HTTP_NAME, Some(HTTP_PATH), BOOT_MAC),
+            // A composite IPv4 reference is usable when both paths match the DPU.
+            (
+                "two IPv4 HTTP instances",
+                NEW_HTTP_NAME,
+                Some("MAC(020000000001)/IPv4(0.0.0.0)/Uri(),MAC(020000000001)/IPv4(0.0.0.0)/Uri()"),
+                BOOT_MAC,
+            ),
             // A non-HPE IPv4 consumer uses the same optional MAC field.
             ("MAC without interface type", NEW_HTTP_NAME, Some("MAC(020000000001)/IPv4(0.0.0.0)/Uri()"), BOOT_MAC),
             ("old firmware", LEGACY_HTTP_NAME, Some(HTTP_PATH), BOOT_MAC),
@@ -1352,6 +1359,13 @@ mod tests {
     #[test]
     fn http_ipv4_boot_matching_rejects_other_devices_and_malformed_paths() {
         let cases = [
+            // The matching label cannot rescue a reference that also contains PXE.
+            (
+                "mixed HTTP and PXE instances",
+                NEW_HTTP_NAME,
+                Some("MAC(020000000001)/IPv4(0.0.0.0)/Uri(),MAC(020000000001)/IPv4(0.0.0.0)"),
+                BOOT_MAC,
+            ),
             (
                 "wrong NIC",
                 NEW_HTTP_NAME,
