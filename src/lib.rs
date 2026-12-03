@@ -1364,11 +1364,17 @@ impl std::fmt::Display for HttpBootFamily {
 
 impl HttpBootFamily {
     /// A UEFI HTTP option ends with the requested IP node and a URI; PXE has no
-    /// URI. Split before the URI, whose own URL may contain slashes.
+    /// URI. The MAC must match in full, with or without its optional
+    /// interface type. Split before the URI, whose URL may contain slashes.
     fn matches_device_path(self, path: &str, compact_mac: &str) -> bool {
         let Some((network, uri)) = path.split_once("/Uri(") else {
             return false;
         };
+        // A comma after a device node starts another device-path instance.
+        // Never take a MAC from one instance and an IP/URI from another.
+        if network.contains("),") {
+            return false;
+        }
         let ip_node = match self {
             Self::Ipv4 => "IPv4(",
             Self::Ipv6 => "IPv6(",
@@ -1385,8 +1391,9 @@ impl HttpBootFamily {
             && network.split('/').any(|node| {
                 node.strip_prefix("MAC(")
                     .and_then(|node| node.strip_suffix(')'))
-                    .and_then(|node| node.split_once(','))
-                    .is_some_and(|(address, _)| address.eq_ignore_ascii_case(compact_mac))
+                    // UEFI text may omit the interface type after the address.
+                    .and_then(|fields| fields.split(',').next())
+                    .is_some_and(|mac| mac.eq_ignore_ascii_case(compact_mac))
             })
     }
 }
@@ -1581,6 +1588,29 @@ mod tests {
             "MAC(020000000001,0x1)/IPv6(::)/Dns(2001:db8::53)/Uri(http://boot.example/image)";
         assert!(HttpBootFamily::Ipv6.matches_device_path(path, "020000000001"));
         assert!(!HttpBootFamily::Ipv4.matches_device_path(path, "020000000001"));
+    }
+
+    /// Omitting the interface type preserves exact NIC, family and HTTP matching.
+    #[test]
+    fn mac_without_interface_type_still_requires_the_requested_http_interface() {
+        let mac = "0200000000ab";
+        let path = "MAC(0200000000Ab)/IPv6(::)/Uri()";
+        assert!(HttpBootFamily::Ipv6.matches_device_path(path, mac));
+        assert!(!HttpBootFamily::Ipv6.matches_device_path(path, "0200000000ac"));
+        assert!(!HttpBootFamily::Ipv4.matches_device_path(path, mac));
+        for invalid in [
+            // Production selectors are full-width; firmware can supply a bad field.
+            "MAC(0200000000A)/IPv6(::)/Uri()",
+            "MAC(0200000000Ab00)/IPv6(::)/Uri()",
+            // This port has only PXE, even if another instance has an HTTP URI.
+            "MAC(0200000000Ab)/IPv6(::)",
+            "MAC(0200000000Ab)/IPv6(::),PciRoot(2)/MAC(0200000000Ac,0x1)/IPv6(::)/Uri()",
+        ] {
+            assert!(
+                !HttpBootFamily::Ipv6.matches_device_path(invalid, mac),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

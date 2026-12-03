@@ -1301,6 +1301,8 @@ mod tests {
                 BOOT_MAC,
             ),
             ("new firmware", NEW_HTTP_NAME, Some(HTTP_PATH), BOOT_MAC),
+            // A non-HPE IPv4 consumer uses the same optional MAC field.
+            ("MAC without interface type", NEW_HTTP_NAME, Some("MAC(020000000001)/IPv4(0.0.0.0)/Uri()"), BOOT_MAC),
             ("old firmware", LEGACY_HTTP_NAME, Some(HTTP_PATH), BOOT_MAC),
             (
                 "old firmware without path",
