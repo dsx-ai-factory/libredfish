@@ -489,6 +489,28 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
     let ipv4_order = redfish.get_system().await?.boot.boot_order;
     assert_eq!(ipv4_order.first().map(String::as_str), Some("Boot002B"));
     assert!(redfish.is_boot_order_setup(nic).await?);
+    // Both public status paths must see the disk that moved ahead of IPv4
+    // during discovery before reporting that the host can boot from this NIC.
+    let moved = serde_json::json!({
+        "Boot": {"BootOrder": ["Boot002B", "Boot0013"]},
+        "@mock.afterGet": {"Boot": {"BootOrder": ["Boot0013"]}}
+    });
+    client.patch("Systems/1", moved.clone()).await?;
+    assert!(!redfish.is_boot_order_setup(nic).await?);
+    client.patch("Systems/1", moved).await?;
+    let status = redfish.machine_setup_status(Some(nic)).await?;
+    assert!(status.diffs.iter().any(|diff| diff.key == "boot_first"
+        && diff.actual == "Boot0013"
+        && diff.expected.contains("order changed during discovery")));
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({"Boot":{"BootOrder":ipv4_order}}),
+        )
+        .await?;
+    // This legacy aggregate checks IPv4, independently of the other BIOS diffs.
+    let status = redfish.machine_setup_status(Some(nic)).await?;
+    assert!(!status.diffs.iter().any(|diff| diff.key == "boot_first"));
     assert!(
         !redfish
             .is_http_boot_first(nic, libredfish::HttpBootFamily::Ipv6)
@@ -500,6 +522,16 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
         .await?;
     let ipv6_order = redfish.get_system().await?.boot.boot_order;
     assert_eq!(ipv6_order.first().map(String::as_str), Some("Boot002C"));
+    let status = redfish.machine_setup_status(Some(nic)).await?;
+    let diff = status
+        .diffs
+        .iter()
+        .find(|diff| diff.key == "boot_first")
+        .expect("IPv4 boot-order difference");
+    assert_eq!(
+        (diff.expected.as_str(), diff.actual.as_str()),
+        ("Boot002B", "Boot002C")
+    );
     assert!(
         redfish
             .is_http_boot_first(nic, libredfish::HttpBootFamily::Ipv6)
@@ -610,6 +642,314 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
             serde_json::json!({"DisplayName": "B8:3F:D2:D7:F7:4A (HTTP(S) IPv6)"}),
         )
         .await?;
+    assert!(matches!(
+        redfish.set_http_boot_first(nic, v6).await,
+        Err(libredfish::RedfishError::MissingBootOption(_))
+    ));
+
+    verify_hpe_ordered_http_options(redfish, nic).await
+}
+
+/// The collection may include duplicates and firmware can reorder them while
+/// the client reads their resources. Check the actual order iLO would retain.
+async fn verify_hpe_ordered_http_options(
+    redfish: &dyn libredfish::Redfish,
+    nic: libredfish::BootInterfaceRef<'_>,
+) -> anyhow::Result<()> {
+    let client = &redfish.std_redfish().client;
+    let v6 = libredfish::HttpBootFamily::Ipv6;
+    // Copy the captured HTTP path so both references qualify on this NIC.
+    // The collection always lists Boot002C before Boot002A.
+    let http_resource = "Systems/1/BootOptions/1";
+    let (_, http): (_, serde_json::Value) = client.get(http_resource).await?;
+    client
+        .patch(
+            http_resource,
+            serde_json::json!({"BootOptionEnabled": true, "DisplayName": null}),
+        )
+        .await?;
+    // Member 4 has no reference and cannot be in BootOrder. Scans that need
+    // the disk at member 9 must pass it without rejecting the whole inventory.
+    client
+        .patch(
+            "Systems/1/BootOptions/4",
+            serde_json::json!({"BootOptionReference": null}),
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1/BootOptions/2",
+            serde_json::json!({
+                "UefiDevicePath": http["UefiDevicePath"]
+            }),
+        )
+        .await?;
+    for (case, ready, before, after) in [
+        // No other member accounts for Boot0021. A schema-valid null is
+        // unlisted, not a decode error to propagate after exhausting inventory.
+        (
+            "null reference is not an unreadable member",
+            false,
+            vec!["Boot0021", "Boot002C"],
+            vec!["Boot002C", "Boot0021"],
+        ),
+        // An unlisted duplicate cannot mask the eligible first reference.
+        (
+            "unlisted duplicate",
+            true,
+            vec!["Boot002A", "Boot0013"],
+            vec!["Boot002A", "Boot0013"],
+        ),
+        // Neither the first nor the last eligible collection member always wins.
+        (
+            "later collection member wins",
+            false,
+            vec!["Boot0013", "Boot002A", "Boot002C"],
+            vec!["Boot002A", "Boot0013", "Boot002C"],
+        ),
+        (
+            "earlier collection member wins",
+            false,
+            vec!["Boot0013", "Boot002C", "Boot002A"],
+            vec!["Boot002C", "Boot0013", "Boot002A"],
+        ),
+    ] {
+        client
+            .patch(
+                "Systems/1",
+                serde_json::json!({"Boot":{"BootOrder": before}}),
+            )
+            .await?;
+        assert_eq!(redfish.is_http_boot_first(nic, v6).await?, ready, "{case}");
+        assert!(
+            redfish.set_http_boot_first(nic, v6).await?.is_none(),
+            "{case}"
+        );
+        assert_eq!(redfish.get_system().await?.boot.boot_order, after, "{case}");
+        assert!(redfish.is_http_boot_first(nic, v6).await?, "{case}");
+    }
+    // The old order needs member 4, which has become unreadable. The new
+    // first entry is independently provable. On the final GET, change the disk
+    // order once more: an otherwise invisible redundant PATCH would erase it.
+    client
+        .patch(
+            "Systems/1/BootOptions/4",
+            serde_json::json!({"BootOptionReference": 17}),
+        )
+        .await?;
+    let ready = ["Boot002C", "Boot0013", "Boot002A"];
+    let latest = ["Boot002C", "Boot002A", "Boot0013"];
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": ["Boot0021", "Boot002A", "Boot002C"]},
+                "@mock.afterGet": {
+                    "Boot": {"BootOrder": ready},
+                    "@mock.afterGet": {
+                        "Boot": {"BootOrder": ready},
+                        "@mock.afterGet": {"Boot": {"BootOrder": latest}}
+                    }
+                }
+            }),
+        )
+        .await?;
+    assert!(redfish.set_http_boot_first(nic, v6).await?.is_none());
+    assert_eq!(redfish.get_system().await?.boot.boot_order, latest);
+
+    // On a reorder, eligibility must also be read again: iLO disabled the
+    // previously observed winner, leaving the other HTTP entry as the winner.
+    client
+        .patch(
+            "Systems/1/BootOptions/4",
+            serde_json::json!({"BootOptionReference": null}),
+        )
+        .await?;
+    client
+        .patch(
+            http_resource,
+            serde_json::json!({
+                "BootOptionEnabled": true, "@mock.afterGet": {"BootOptionEnabled": false}
+            }),
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": ["Boot002C", "Boot002A"]},
+                "@mock.afterGet": {"Boot": {"BootOrder": ["Boot0013", "Boot002C", "Boot002A"]}}
+            }),
+        )
+        .await?;
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002A", "Boot002C", "Boot0013"]
+    );
+    client
+        .patch(
+            http_resource,
+            serde_json::json!({"BootOptionEnabled": true}),
+        )
+        .await?;
+    // Two changes exhaust this call's retry. The extra disk appears after
+    // the final GET and witnesses that no stale or redundant PATCH was sent.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": ["Boot0013", "Boot002A", "Boot002C"]},
+                "@mock.afterGet": {
+                    "Boot": {"BootOrder": ["Boot0013", "Boot002C", "Boot002A"]},
+                    "@mock.afterGet": {
+                        "Boot": {"BootOrder": ["Boot000F", "Boot002A"]},
+                        "@mock.afterGet": {"Boot": {"BootOrder": ["Boot000F", "Boot002A", "Boot0013"]}}
+                    }
+                }
+            }),
+        )
+        .await?;
+    assert!(matches!(
+        redfish.set_http_boot_first(nic, v6).await,
+        Err(libredfish::RedfishError::BootOrderChanged)
+    ));
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot000F", "Boot002A", "Boot0013"]
+    );
+    // A fresh poll can promote the remaining eligible entry once iLO settles.
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002A", "Boot000F", "Boot0013"]
+    );
+
+    // An initially unlisted option can become promotable during this call.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": []},
+                "@mock.afterGet": {"Boot": {"BootOrder": ["Boot0013", "Boot002C"]}}
+            }),
+        )
+        .await?;
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002C", "Boot0013"]
+    );
+
+    // Expansion must neither expose the test control data nor consume the
+    // update staged for the next direct GET of this System.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": ["Boot002C"]},
+                "@mock.afterGet": {"Boot": {"BootOrder": ["Boot0013"]}}
+            }),
+        )
+        .await?;
+    let (_, expanded): (_, serde_json::Value) = client.get("Systems?$expand=.($levels=1)").await?;
+    let system = &expanded["Members"][0];
+    assert_eq!(system["Boot"]["BootOrder"], serde_json::json!(["Boot002C"]));
+    assert!(system.get("@mock.afterGet").is_none());
+    assert_eq!(redfish.get_system().await?.boot.boot_order, ["Boot002C"]);
+    assert_eq!(redfish.get_system().await?.boot.boot_order, ["Boot0013"]);
+
+    // Eligible options outside BootOrder must not be inserted into it.
+    let disk_only = ["Boot0013"];
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({"Boot":{"BootOrder": disk_only}}),
+        )
+        .await?;
+    assert!(!redfish.is_http_boot_first(nic, v6).await?);
+    assert!(matches!(
+        redfish.set_http_boot_first(nic, v6).await,
+        Err(libredfish::RedfishError::MissingBootOption(reason)) if reason.contains("in BootOrder")
+    ));
+    assert_eq!(redfish.get_system().await?.boot.boot_order, disk_only);
+
+    // A disabled first option must not hide a listed, enabled one. Supply
+    // the second option's identity through its label, as on pathless iLO entries.
+    client
+        .patch(
+            http_resource,
+            serde_json::json!({"BootOptionEnabled": false}),
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1/BootOptions/2",
+            serde_json::json!({
+                "UefiDevicePath": null, "DisplayName": "B8:3F:D2:D7:F7:4A (HTTP(S) IPv6)"
+            }),
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({"Boot":{"BootOrder":["Boot002C", "Boot002A"]}}),
+        )
+        .await?;
+    assert!(!redfish.is_http_boot_first(nic, v6).await?);
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002A", "Boot002C"]
+    );
+    client
+        .patch(
+            http_resource,
+            serde_json::json!({"BootOptionEnabled": true}),
+        )
+        .await?;
+
+    // An unreadable member is an error only if it could still change the answer.
+    client
+        .patch(
+            "Systems/1/BootOptions/4",
+            serde_json::json!({"BootOptionReference": 17}),
+        )
+        .await?;
+    // One ineligible member resolves both occurrences; preserve them on write.
+    // The unreadable member precedes the disk in collection order. Once the
+    // real disk is read, no unresolved slot depends on that error.
+    let before = ["Boot0013", "Boot0013", "Boot002C"];
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({"Boot":{"BootOrder": before}}),
+        )
+        .await?;
+    assert!(!redfish.is_http_boot_first(nic, v6).await?);
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002C", "Boot0013", "Boot0013"]
+    );
+    // The unaccounted reference might qualify: don't promote a known option past it.
+    let unknown_first = ["Boot0021", "Boot002C"];
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({"Boot":{"BootOrder": unknown_first}}),
+        )
+        .await?;
+    assert!(matches!(
+        redfish.set_http_boot_first(nic, v6).await,
+        Err(libredfish::RedfishError::JsonDeserializeError { .. })
+    ));
+    assert_eq!(redfish.get_system().await?.boot.boot_order, unknown_first);
+    // With no listed references, even the malformed inventory is irrelevant.
+    client
+        .patch("Systems/1", serde_json::json!({"Boot":{"BootOrder": []}}))
+        .await?;
+    assert!(!redfish.is_http_boot_first(nic, v6).await?);
     assert!(matches!(
         redfish.set_http_boot_first(nic, v6).await,
         Err(libredfish::RedfishError::MissingBootOption(_))

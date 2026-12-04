@@ -867,6 +867,8 @@ pub trait Redfish: Send + Sync + 'static {
     /// uses a vendor-native Redfish `EthernetInterface.Id`.
     /// `BootInterfaceRef::Pair` supplies both so the vendor can use its native
     /// identifier directly.
+    /// HPE uses the IPv4 [`Self::set_http_boot_first`] contract, including
+    /// [`RedfishError::BootOrderChanged`]: retry later without resetting the host.
     fn set_boot_order_dpu_first<'a>(
         &'a self,
         boot_interface: BootInterfaceRef<'a>,
@@ -926,8 +928,13 @@ pub trait Redfish: Send + Sync + 'static {
         }
     }
 
-    /// Request that the selected NIC's HTTP option come first. HPE can return
-    /// success without changing the order during POST: check [`Self::is_http_boot_first`]
+    /// Request that the selected NIC's HTTP option come first. HPE promotes the
+    /// earliest eligible reference already in `BootOrder`. An eligible first
+    /// reference needs no write; no eligible listed reference yields
+    /// [`RedfishError::MissingBootOption`] rather than inserting one. If the order changes
+    /// during discovery, HPE retries once with fresh options. A second change returns
+    /// [`RedfishError::BootOrderChanged`] without writing: poll again, without a reboot.
+    /// HPE can return success without changing the order during POST: check [`Self::is_http_boot_first`]
     /// and retry once POST has finished. The IPv4 default delegates to the backend's
     /// existing order setter; unsupported IPv6 returns [`RedfishError::NotSupported`].
     fn set_http_boot_first<'a>(
@@ -943,8 +950,10 @@ pub trait Redfish: Send + Sync + 'static {
         }
     }
 
-    /// On HPE, false means no eligible option was found or it is not first. A
-    /// device path mixing HTTP boot with another NIC, family or PXE is ineligible.
+    /// HPE confirms that the observed first reference is eligible and still first after
+    /// discovery. An empty order, an ineligible first entry or a different first entry at
+    /// confirmation returns false. An unreadable entry that prevents a decision is an error.
+    /// A device path mixing HTTP boot with another NIC, family or PXE is ineligible.
     /// The IPv4 default retains [`Self::is_boot_order_setup`] semantics;
     /// unsupported IPv6 returns [`RedfishError::NotSupported`].
     fn is_http_boot_first<'a>(
