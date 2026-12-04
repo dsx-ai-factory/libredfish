@@ -447,11 +447,7 @@ impl Redfish for RedfishStandard {
         &'a self,
         option_id: &'a str,
     ) -> crate::RedfishFuture<'a, Result<BootOption, RedfishError>> {
-        Box::pin(async move {
-            let url = format!("Systems/{}/BootOptions/{}", self.system_id(), option_id);
-            let (_status_code, body) = self.client.get(&url).await?;
-            Ok(body)
-        })
+        Box::pin(self.read_boot_option(option_id))
     }
 
     fn boot_once<'a>(&'a self, target: Boot) -> crate::RedfishFuture<'a, Result<(), RedfishError>> {
@@ -1582,6 +1578,15 @@ impl RedfishStandard {
         let url = format!("Systems/{}/BootOptions", self.system_id());
         let (_status_code, body) = self.client.get(&url).await?;
         Ok(body)
+    }
+
+    /// Use the same member endpoint for the standard model and vendor-specific readers.
+    pub(crate) async fn read_boot_option<T: serde::de::DeserializeOwned + std::fmt::Debug>(
+        &self,
+        option_id: &str,
+    ) -> Result<T, RedfishError> {
+        let url = format!("Systems/{}/BootOptions/{}", self.system_id(), option_id);
+        Ok(self.client.get(&url).await?.1)
     }
 
     pub async fn get_first_boot_option(&self) -> Result<BootOption, RedfishError> {

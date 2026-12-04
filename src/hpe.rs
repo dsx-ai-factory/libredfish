@@ -79,6 +79,17 @@ pub struct Bmc {
     s: RedfishStandard,
 }
 
+// iLO permits a null label or reference. A path can identify an unlabeled
+// option, but an option without a reference cannot appear in BootOrder.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HpeHttpBootOption {
+    boot_option_reference: Option<String>,
+    boot_option_enabled: Option<bool>,
+    display_name: Option<String>,
+    uefi_device_path: Option<String>,
+}
+
 // The IPv6-only policy removes IPv4 boot entries. Auto keeps both families
 // available, while Automatic lets the selected IPv6 NIC use DHCPv6.
 const IPV6_BOOT_ENVIRONMENT: [(&str, &str); 2] = [
@@ -230,14 +241,30 @@ impl Redfish for Bmc {
             let mut diffs = self.diff_bios_bmc_attr(HttpBootFamily::Ipv4).await?;
 
             if let Some(mac) = boot_interface_mac {
-                let (expected, actual) = self
-                    .get_expected_and_actual_first_boot_option(mac, HttpBootFamily::Ipv4)
-                    .await?;
-                if expected.is_none() || expected != actual {
+                let order = self.get_system().await?.boot.boot_order;
+                let expected = self
+                    .http_boot_position(mac, HttpBootFamily::Ipv4, &order)
+                    .await?
+                    .map(|position| order[position].clone());
+                let confirmed = self.get_system().await?.boot.boot_order;
+                let ready = expected.is_some()
+                    && expected.as_ref() == order.first()
+                    && expected.as_ref() == confirmed.first();
+                if !ready {
+                    // A changed order can remove the old winner or introduce a
+                    // better one. Don't pair that stale target with a fresh actual.
+                    let expected = if confirmed == order {
+                        expected.unwrap_or_else(|| "Not found".into())
+                    } else {
+                        format!("IPv4 HTTP boot on {mac} (order changed during discovery; recheck)")
+                    };
                     diffs.push(MachineSetupDiff {
                         key: "boot_first".to_string(),
-                        expected: expected.unwrap_or_else(|| "Not found".to_string()),
-                        actual: actual.unwrap_or_else(|| "Not found".to_string()),
+                        expected,
+                        actual: confirmed
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "Not found".into()),
                     });
                 }
             }
@@ -650,14 +677,33 @@ impl Redfish for Bmc {
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
             let mac = crate::resolve_boot_interface_mac(self, boot_interface).await?;
-            let boot_ref = self
-                .http_boot_reference(&mac, family)
-                .await?
-                .ok_or_else(|| {
-                    RedfishError::MissingBootOption(format!("HTTP {family} {}", mac.to_uppercase()))
-                })?;
-
-            match self.set_first_boot(&boot_ref).await {
+            let missing = || {
+                RedfishError::MissingBootOption(format!(
+                    "HTTP {family} {} in BootOrder",
+                    mac.to_uppercase()
+                ))
+            };
+            let mut order = self.get_system().await?.boot.boot_order;
+            let mut selection = self.http_boot_position(&mac, family, &order).await;
+            let refreshed = self.get_system().await?.boot.boot_order;
+            if refreshed != order {
+                // iLO may also have replaced or disabled members. Discard the
+                // entire lookup, including a read error from the old inventory.
+                order = refreshed;
+                selection = self.http_boot_position(&mac, family, &order).await;
+                if self.get_system().await?.boot.boot_order != order {
+                    // No PATCH was sent. Leave a moving order alone until a later poll.
+                    return Err(RedfishError::BootOrderChanged);
+                }
+            }
+            let position = selection?.ok_or_else(missing)?;
+            if position == 0 {
+                return Ok(None);
+            }
+            order.swap(0, position);
+            let body = HashMap::from([("Boot", HashMap::from([("BootOrder", order)]))]);
+            let url = format!("Systems/{}", self.s.system_id());
+            match self.s.client.patch(&url, body).await {
                 Err(RedfishError::HTTPErrorCode {
                     url,
                     status_code,
@@ -665,8 +711,8 @@ impl Redfish for Bmc {
                 }) => {
                     if response_body.contains("UnableToModifyDuringSystemPOST") {
                         tracing::info!(
-                        "redfish set_first_boot might fail due to HPE POST race condition, ignore."
-                    );
+                            "iLO rejected the HTTP boot order change during POST; retry after POST"
+                        );
                         Ok(None)
                     } else {
                         Err(RedfishError::HTTPErrorCode {
@@ -676,7 +722,7 @@ impl Redfish for Bmc {
                         })
                     }
                 }
-                Ok(()) => Ok(None),
+                Ok(_) => Ok(None),
                 Err(e) => Err(e),
             }
         })
@@ -703,10 +749,17 @@ impl Redfish for Bmc {
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
         Box::pin(async move {
             let mac = crate::resolve_boot_interface_mac(self, boot_interface).await?;
-            let (expected, actual) = self
-                .get_expected_and_actual_first_boot_option(&mac, family)
-                .await?;
-            Ok(expected.is_some() && expected == actual)
+            let order = self.get_system().await?.boot.boot_order;
+            let Some(first) = order.first() else {
+                return Ok(false);
+            };
+            // Report ready only if that same eligible entry is still first.
+            // Unrelated changes further down the order don't affect readiness.
+            Ok(self
+                .http_boot_position(&mac, family, std::slice::from_ref(first))
+                .await?
+                .is_some()
+                && self.get_system().await?.boot.boot_order.first() == Some(first))
         })
     }
 
@@ -1185,39 +1238,17 @@ impl Bmc {
         })
     }
 
-    /// Set this option as the first one in BootOrder.
-    /// boot_ref should look like e.g. "Boot0028"
-    async fn set_first_boot(&self, boot_ref: &str) -> Result<(), RedfishError> {
-        let mut order = self.get_system().await?.boot.boot_order;
-        let Some(source_pos) = order.iter().position(|bo| bo == boot_ref) else {
-            return Err(RedfishError::MissingBootOption(format!(
-                "BootOrder does not contain '{boot_ref}'"
-            )));
-        };
-        order.swap(0, source_pos);
-
-        let body = HashMap::from([("Boot", HashMap::from([("BootOrder", order)]))]);
-        let url = format!("Systems/{}", self.s.system_id());
-        self.s.client.patch(&url, body).await.map(|_status_code| ())
-    }
-
-    async fn get_expected_and_actual_first_boot_option(
+    /// Both status and promotion use the earliest eligible reference in the
+    /// supplied persistent order. iLO collection member IDs are not boot references.
+    async fn http_boot_position(
         &self,
         boot_interface_mac: &str,
         family: HttpBootFamily,
-    ) -> Result<(Option<String>, Option<String>), RedfishError> {
-        let expected = self.http_boot_reference(boot_interface_mac, family).await?;
-        let actual = self.get_system().await?.boot.boot_order.into_iter().next();
-        Ok((expected, actual))
-    }
-
-    // iLO lists PXE and HTTP on the same port for each family. The status check
-    // and write must agree on the same reference, not just find the right MAC.
-    async fn http_boot_reference(
-        &self,
-        boot_interface_mac: &str,
-        family: HttpBootFamily,
-    ) -> Result<Option<String>, RedfishError> {
+        order: &[String],
+    ) -> Result<Option<usize>, RedfishError> {
+        if order.is_empty() {
+            return Ok(None);
+        }
         let Ok(mac) = boot_interface_mac.parse::<mac_address::MacAddress>() else {
             return Ok(None);
         };
@@ -1227,13 +1258,45 @@ impl Bmc {
             HttpBootFamily::Ipv4 => "IPv4",
             HttpBootFamily::Ipv6 => "IPv6",
         };
-        let all = self.get_boot_options().await?;
-        for b in all.members {
-            let id = b.odata_id_get()?;
-            let opt = self.get_boot_option(id).await?;
-            if opt.boot_option_enabled == Some(false) {
+        // Only unresolved references ahead of the best match can affect the
+        // result. Keep their positions in the original order for the final swap.
+        let mut unresolved: Vec<_> = order.iter().enumerate().collect();
+        let mut best = None;
+        let mut member_error = None;
+        for member in self.get_boot_options().await?.members {
+            // A trailing slash on a member URI does not identify the collection.
+            let Some(id) = member.odata_id.rsplit('/').find(|part| !part.is_empty()) else {
+                member_error.get_or_insert_with(|| RedfishError::GenericError {
+                    error: "Empty HPE BootOptions member URI".into(),
+                });
                 continue;
-            }
+            };
+            let opt: HpeHttpBootOption = match self.s.read_boot_option(id).await {
+                Ok(option) => option,
+                // Another member may account for every slot ahead of the winner.
+                // Preserve a missing, empty or malformed member until we know
+                // it matters. Server, auth and transport failures still stop the scan.
+                Err(e)
+                    if e.not_found()
+                        || matches!(
+                            e,
+                            RedfishError::NoContent | RedfishError::JsonDeserializeError { .. }
+                        ) =>
+                {
+                    member_error.get_or_insert(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let Some(reference) = opt.boot_option_reference else {
+                continue;
+            };
+            let Some(index) = unresolved
+                .iter()
+                .position(|(_, entry)| **entry == reference)
+            else {
+                continue;
+            };
             // OCP display names need not include a MAC. Trust a supplied path;
             // never let a misleading label override a PXE or different-port path.
             let matches =
@@ -1242,16 +1305,29 @@ impl Bmc {
                 } else {
                     let mut words = opt
                         .display_name
+                        .as_deref()
+                        .unwrap_or_default()
                         .split(|c: char| !c.is_ascii_alphanumeric() && c != ':');
                     words.clone().any(|w| w.eq_ignore_ascii_case("HTTP"))
                         && words.clone().any(|w| w.eq_ignore_ascii_case(label_family))
                         && words.any(|w| w.eq_ignore_ascii_case(&mac))
                 };
-            if matches {
-                return Ok(Some(opt.boot_option_reference));
+            if matches && opt.boot_option_enabled != Some(false) {
+                best = Some(unresolved[index].0);
+                unresolved.truncate(index);
+            } else {
+                unresolved.retain(|(_, entry)| **entry != reference);
+            }
+            if unresolved.is_empty() {
+                break;
             }
         }
-        Ok(None)
+        if !unresolved.is_empty() {
+            if let Some(error) = member_error {
+                return Err(error);
+            }
+        }
+        Ok(best)
     }
 
     // move hpe specific code here

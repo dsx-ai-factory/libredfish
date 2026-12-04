@@ -114,6 +114,7 @@ import sys
 import argparse
 import time
 import collections.abc
+import copy
 import json
 import threading
 import datetime
@@ -176,6 +177,26 @@ class RfMockupServer(BaseHTTPRequestHandler):
     """
 
     patchedLinks = dict()
+    afterGetUpdates = dict()
+
+    def apply_patch(self, fpath, payload, updates):
+        # A test PATCH can stage another patch for the next direct GET. Keep
+        # this control data out of resources returned by collection expansion.
+        after_read = updates.pop("@mock.afterGet", None)
+        if after_read is not None:
+            self.afterGetUpdates[fpath] = after_read
+        dict_merge(payload, updates)
+        self.patchedLinks[fpath] = payload
+
+    @staticmethod
+    def read_projection(path, payload):
+        # Direct and expanded GETs expose the same fields without changing
+        # the stored resource that a later staged update will use.
+        data = copy.deepcopy(payload)
+        data.pop("@Redfish.Copyright", None)
+        if "EventService/Subscriptions" in path and data.get("HttpHeaders") is not None:
+            data["HttpHeaders"] = []
+        return data
 
     def construct_path(self, path, filename):
         """construct_path
@@ -481,9 +502,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
                         path = self.construct_path(odata_id, "index.json")
                         res, response_data = self.get_cached_link(path)
                         if res:
-                            # Remove copyright information
-                            response_data.pop("@Redfish.Copyright", None)
-                            current_data[key] = response_data
+                            current_data[key] = self.read_projection(odata_id, response_data)
                             # Mark value as expanded
                             expanded = True
                     # Add the current data to expand on
@@ -503,9 +522,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
                                 path = self.construct_path(odata_id, "index.json")
                                 res, response_data = self.get_cached_link(path)
                                 if res:
-                                    # Remove copyright information
-                                    response_data.pop("@Redfish.Copyright", None)
-                                    value[index] = response_data
+                                    value[index] = self.read_projection(odata_id, response_data)
                                     expanded = True
                             # Add dictionary array items to stack to
                             # continue expand
@@ -611,16 +628,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("OData-Version", "4.0")
 
-            # Strip the @Redfish.Copyright property
-            output_data = payload
-            output_data.pop("@Redfish.Copyright", None)
-
-            # Query Subscriptions should not return HttpHeaders.
-            if "EventService/Subscriptions" in self.path:
-                if output_data.get("HttpHeaders") is not None:
-                    # This array is null or an empty array in responses.
-                    # An empty array is the preferred return value on read operations.
-                    output_data["HttpHeaders"] = []
+            output_data = self.read_projection(path, payload)
 
             # Query evaluate
             if output_data.get("Members") is not None:
@@ -649,7 +657,12 @@ class RfMockupServer(BaseHTTPRequestHandler):
                 levels = int(regex_groups[2]) if regex_groups[1] else 1
                 self.handle_expand_query(output_data, expand_type, levels)
 
+            # A test can stage a firmware update immediately after this read.
+            # Return the observed snapshot, not the values for the next request.
             encoded_data = json.dumps(output_data, sort_keys=True, indent=4, separators=(",", ": ")).encode()
+            after_read = self.afterGetUpdates.pop(fpath, None)
+            if after_read is not None:
+                self.apply_patch(fpath, payload, after_read)
 
             if not (self.server.headers and (os.path.isfile(fpath_headers))):
                 self.send_header("Content-Length", len(encoded_data))
@@ -757,10 +770,8 @@ class RfMockupServer(BaseHTTPRequestHandler):
                     logger.info(self.headers.get("content-type"))
                     logger.info(data_received)
                     logger.info(payload)
-                    dict_merge(payload, data_received)
+                    self.apply_patch(fpath, payload, data_received)
                     logger.info(payload)
-                    # put into self.patchedLinks
-                    self.patchedLinks[fpath] = payload
                     self.send_response(204)
             else:
                 self.send_response(404)
@@ -926,6 +937,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
             success, parentData = self.get_cached_link(parent_path)
             if success and parentData.get("Members") is not None:
                 self.patchedLinks[fpath] = "404"
+                self.afterGetUpdates.pop(fpath, None)
                 parentData["Members"] = [x for x in parentData["Members"] if not x["@odata.id"] == self.path]
                 parentData["Members@odata.count"] = len(parentData["Members"])
                 self.patchedLinks[parent_path] = parentData

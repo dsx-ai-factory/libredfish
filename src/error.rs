@@ -59,6 +59,11 @@ pub enum RedfishError {
     #[error("No such boot option {0}")]
     MissingBootOption(String),
 
+    /// Firmware changed the persistent order during both discovery attempts.
+    /// No write was sent; retry discovery on a later poll without resetting the host.
+    #[error("Firmware boot order changed during discovery; no boot order was written")]
+    BootOrderChanged,
+
     #[error("UnnecessaryOperation such as trying to turn on a machine that is already on.")]
     UnnecessaryOperation,
 
