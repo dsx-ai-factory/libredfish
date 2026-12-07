@@ -1888,3 +1888,6 @@ mod tests {
 
 #[cfg(test)]
 mod power_state_tests;
+
+#[cfg(test)]
+mod collection_pages_tests;
