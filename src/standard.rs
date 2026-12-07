@@ -1463,6 +1463,13 @@ pub(crate) fn next_page(
     }))
 }
 
+/// Returns the form of `page` used to tell whether a page was already read: the same
+/// path with and without a trailing slash is the same page.
+fn page_key(page: &str) -> String {
+    let (path, query) = page.split_once('?').unwrap_or((page, ""));
+    format!("{}?{query}", path.trim_end_matches('/'))
+}
+
 impl RedfishStandard {
     //
     // PUBLIC
@@ -1488,12 +1495,12 @@ impl RedfishStandard {
                 self.client.get_with_timeout(&page, timeout).await?;
             let next = next_page(&page, &body)?;
             member_ids.extend(self.parse_members(&page, body)?);
-            seen.insert(page);
+            seen.insert(page_key(&page));
             page = match next {
                 Some(next) => next,
                 None => return Ok(member_ids),
             };
-            if seen.contains(&page) {
+            if seen.contains(&page_key(&page)) {
                 return Err(RedfishError::GenericError {
                     error: format!("Collection {url} repeats page {page}"),
                 });

@@ -82,7 +82,7 @@ fn chassis_page(ids: &[&str], next: Option<&str>) -> Value {
         .iter()
         .map(|id| json!({"@odata.id": format!("/redfish/v1/Chassis/{id}")}))
         .collect();
-    let mut page = json!({"Members": members, "Members@odata.count": 3});
+    let mut page = json!({"Members": members});
     if let Some(next) = next {
         page[NEXT_LINK] = json!(next);
     }
@@ -91,8 +91,13 @@ fn chassis_page(ids: &[&str], next: Option<&str>) -> Value {
 
 /// Resolves `link` as the next link of a page read from `Chassis`.
 fn resolve(link: Value) -> Result<Option<String>, RedfishError> {
+    resolve_from("Chassis", link)
+}
+
+/// Resolves `link` as the next link of a page read from `page`.
+fn resolve_from(page: &str, link: Value) -> Result<Option<String>, RedfishError> {
     let body = HashMap::from([(NEXT_LINK.to_string(), link)]);
-    next_page("Chassis", &body)
+    next_page(page, &body)
 }
 
 /// A collection split into pages returns the members of every page, in order.
@@ -133,6 +138,17 @@ async fn get_members_rejects_repeated_page() {
     assert!(error.contains("repeats page"), "{error}");
 }
 
+/// A next link back to the first page fails the read even when it drops the trailing slash.
+#[tokio::test]
+async fn get_members_rejects_first_page_without_trailing_slash() {
+    let first = chassis_page(&["A"], Some("/redfish/v1/Chassis"));
+    let (standard, server) = paged_client(vec![("Chassis/", first)]).await;
+    let members = standard.get_members("Chassis/").await;
+    finish(server).await;
+    let error = members.unwrap_err().to_string();
+    assert!(error.contains("repeats page"), "{error}");
+}
+
 /// Absolute, full and relative next links all resolve to an API path with its query.
 #[test]
 fn next_page_keeps_path_and_query() {
@@ -145,6 +161,20 @@ fn next_page_keeps_path_and_query() {
     for link in links {
         let next = resolve(json!(link)).unwrap();
         assert_eq!(next.as_deref(), Some("Chassis?$skip=50"), "{link}");
+    }
+}
+
+/// Next links of a page read with a trailing slash, as `get_chassis_all` reads it.
+#[test]
+fn next_page_resolves_from_page_with_trailing_slash() {
+    let links = [
+        ("/redfish/v1/Chassis?$skip=50", "Chassis?$skip=50"),
+        ("https://other.invalid/redfish/v1/Chassis?$skip=50", "Chassis?$skip=50"),
+        ("?$skip=50", "Chassis/?$skip=50"),
+    ];
+    for (link, expected) in links {
+        let next = resolve_from("Chassis/", json!(link)).unwrap();
+        assert_eq!(next.as_deref(), Some(expected), "{link}");
     }
 }
 
