@@ -22,6 +22,10 @@
  */
 use std::collections::HashMap;
 
+use reqwest::{
+    header::{HeaderMap, HeaderValue, ETAG},
+    Method,
+};
 use serde_json::Value;
 
 use crate::{
@@ -31,7 +35,7 @@ use crate::{
         oem::hpe::{self, BootDevices},
         sel::{LogEntry, LogEntryCollection},
         storage::{self},
-        Slot, SystemStatus,
+        ComputerSystem, Slot, SystemStatus,
     },
     network::REDFISH_ENDPOINT,
     standard::RedfishStandard,
@@ -79,6 +83,64 @@ pub struct Bmc {
     s: RedfishStandard,
 }
 
+/// Keep the resource revision with the order it protects; another GET cannot
+/// supply a precondition for an older replacement array.
+struct BootOrderSnapshot {
+    order: Vec<String>,
+    etag: Option<HeaderValue>,
+}
+
+/// Only header absence permits the body fallback. Preserve opaque bytes; a
+/// valid HTTP entity tag need not be UTF-8 or ASCII.
+fn boot_order_etag(headers: Option<&HeaderMap>, body: Option<String>) -> Option<HeaderValue> {
+    let mut values = headers
+        .into_iter()
+        .flat_map(|headers| headers.get_all(ETAG));
+    match (values.next(), values.next()) {
+        (None, _) => body.and_then(|value| HeaderValue::from_str(&value).ok()),
+        (Some(value), None) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Accept one quoted entity tag, not a wildcard or a list of revisions.
+/// Redfish DSP0266 section 6.5 permits weak tags and requires preserving them:
+/// https://redfish.dmtf.org/schemas/DSP0266_1.20.1.html#etags
+fn is_single_entity_tag(value: &[u8]) -> bool {
+    value
+        .strip_prefix(b"W/")
+        .unwrap_or(value)
+        .strip_prefix(b"\"")
+        .and_then(|quoted| quoted.strip_suffix(b"\""))
+        .is_some_and(|opaque| {
+            opaque
+                .iter()
+                .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+        })
+}
+
+/// Classify iLO's message identifier, not arbitrary response prose that can
+/// mention the same token while reporting an unrelated failure.
+fn is_post_refusal(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let matches_id = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|id| id.rsplit('.').next() == Some("UnableToModifyDuringSystemPOST"))
+    };
+    value.pointer("/error/code").is_some_and(matches_id)
+        || value
+            .pointer("/error/@Message.ExtendedInfo")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message.get("MessageId").is_some_and(matches_id))
+            })
+}
+
 // iLO permits a null label or reference. A path can identify an unlabeled
 // option, but an option without a reference cannot appear in BootOrder.
 #[derive(Debug, Deserialize)]
@@ -100,6 +162,23 @@ const IPV6_BOOT_ENVIRONMENT: [(&str, &str); 2] = [
 impl Bmc {
     pub fn new(s: RedfishStandard) -> Result<Bmc, RedfishError> {
         Ok(Bmc { s })
+    }
+
+    /// Read the order and its revision together. Prefer the HTTP ETag, with
+    /// Redfish's body annotation as a fallback when the header is absent.
+    async fn boot_order_snapshot(&self) -> Result<BootOrderSnapshot, RedfishError> {
+        let url = format!("Systems/{}/", self.s.system_id());
+        let (_, system, headers) = self
+            .s
+            .client
+            .req::<ComputerSystem, String>(Method::GET, &url, None, None, None, Vec::new())
+            .await?;
+        let system = system.ok_or(RedfishError::NoContent)?;
+        let etag = boot_order_etag(headers.as_ref(), system.odata.odata_etag);
+        Ok(BootOrderSnapshot {
+            order: system.boot.boot_order,
+            etag,
+        })
     }
 }
 impl Redfish for Bmc {
@@ -683,15 +762,16 @@ impl Redfish for Bmc {
                     mac.to_uppercase()
                 ))
             };
-            let mut order = self.get_system().await?.boot.boot_order;
-            let mut selection = self.http_boot_position(&mac, family, &order).await;
-            let refreshed = self.get_system().await?.boot.boot_order;
-            if refreshed != order {
+            let mut snapshot = self.boot_order_snapshot().await?;
+            let mut selection = self.http_boot_position(&mac, family, &snapshot.order).await;
+            let mut refreshed = self.boot_order_snapshot().await?;
+            if refreshed.order != snapshot.order {
                 // iLO may also have replaced or disabled members. Discard the
                 // entire lookup, including a read error from the old inventory.
-                order = refreshed;
-                selection = self.http_boot_position(&mac, family, &order).await;
-                if self.get_system().await?.boot.boot_order != order {
+                snapshot = refreshed;
+                selection = self.http_boot_position(&mac, family, &snapshot.order).await;
+                refreshed = self.boot_order_snapshot().await?;
+                if refreshed.order != snapshot.order {
                     // No PATCH was sent. Leave a moving order alone until a later poll.
                     return Err(RedfishError::BootOrderChanged);
                 }
@@ -700,27 +780,53 @@ impl Redfish for Bmc {
             if position == 0 {
                 return Ok(None);
             }
+            // The array and its revision must come from the same final read.
+            // The revision covers the whole System, not just BootOrder.
+            let mut order = refreshed.order;
             order.swap(0, position);
             let body = HashMap::from([("Boot", HashMap::from([("BootOrder", order)]))]);
             let url = format!("Systems/{}", self.s.system_id());
-            match self.s.client.patch(&url, body).await {
+            let result = if family == HttpBootFamily::Ipv6 {
+                let etag = refreshed
+                    .etag
+                    .filter(|tag| is_single_entity_tag(tag.as_bytes()))
+                    .ok_or(RedfishError::BootOrderRevisionUnavailable)?;
+                self.s
+                    .client
+                    .patch_with_etag(&url, body, etag)
+                    .await
+                    .map(|_| ())
+            } else {
+                // IPv4 keeps its unconditional PATCH; it does not require a revision.
+                self.s.client.patch(&url, body).await.map(|_| ())
+            };
+            match result {
                 Err(RedfishError::HTTPErrorCode {
                     url,
                     status_code,
                     response_body,
                 }) => {
-                    if response_body.contains("UnableToModifyDuringSystemPOST") {
+                    if family == HttpBootFamily::Ipv6 {
+                        // A precondition failure takes precedence over any other
+                        // message in the body so callers can reconcile the revision.
+                        if status_code != reqwest::StatusCode::PRECONDITION_FAILED
+                            && is_post_refusal(&response_body)
+                        {
+                            tracing::info!(%status_code, "iLO rejected the HTTP boot order change during POST");
+                            return Err(RedfishError::BootOrderWriteDuringPost);
+                        }
+                    } else if response_body.contains("UnableToModifyDuringSystemPOST") {
+                        // Preserve the legacy IPv4 success-on-refusal result.
                         tracing::info!(
                             "iLO rejected the HTTP boot order change during POST; retry after POST"
                         );
-                        Ok(None)
-                    } else {
-                        Err(RedfishError::HTTPErrorCode {
-                            url,
-                            status_code,
-                            response_body,
-                        })
+                        return Ok(None);
                     }
+                    Err(RedfishError::HTTPErrorCode {
+                        url,
+                        status_code,
+                        response_body,
+                    })
                 }
                 Ok(_) => Ok(None),
                 Err(e) => Err(e),
@@ -1442,5 +1548,72 @@ impl Bmc {
         );
         let (_status_code, body) = self.s.client.get(&url).await?;
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::{boot_order_etag, is_single_entity_tag};
+    use reqwest::header::{HeaderMap, HeaderValue, ETAG};
+
+    /// One exact revision is required; wildcard and list semantics would allow
+    /// another writer's revision. Exercise the grammar without HTTP fixtures.
+    #[test]
+    fn entity_tag_requires_one_quoted_revision() {
+        for (tag, valid) in [
+            // Strong and weak tags must keep their original wire spelling.
+            (b"\"revision\"".as_slice(), true),
+            (b"W/\"revision\"", true),
+            // An empty opaque value is still a syntactically valid revision.
+            (b"\"\"", true),
+            // Existence and alternatives do not protect one snapshot.
+            (b"*", false),
+            (b"\"one\", \"two\"", false),
+            // Quotes and the uppercase weak prefix are part of the grammar.
+            (b"revision", false),
+            (b"W/revision", false),
+            (b"w/\"revision\"", false),
+            // Whitespace, embedded quotes and controls are not opaque tag bytes.
+            (b"\"a b\"", false),
+            (b"\"a\"b\"", false),
+            (b"\"\x7f\"", false),
+            // RFC 9110 permits obs-text, including bytes that are not UTF-8.
+            (b"\"\xff\"", true),
+        ] {
+            assert_eq!(is_single_entity_tag(tag), valid, "{tag:?}");
+        }
+    }
+
+    /// A body annotation cannot rescue an ambiguous transport revision. A
+    /// single header wins without interpreting or changing its opaque bytes.
+    #[test]
+    fn response_header_ambiguity_does_not_fall_back_to_body() {
+        for (values, expected) in [
+            // Only header absence permits the body fallback.
+            (vec![], Some(b"\"body\"".as_slice())),
+            // A single header wins, even when it differs from the body.
+            (
+                vec![b"\"header\"".as_slice()],
+                Some(b"\"header\"".as_slice()),
+            ),
+            // Repeated fields are not one usable revision.
+            (vec![b"\"one\"".as_slice(), b"\"two\"".as_slice()], None),
+            // A non-ASCII header must not be replaced with the body tag.
+            (vec![b"\"\xff\"".as_slice()], Some(b"\"\xff\"".as_slice())),
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(
+                    ETAG,
+                    HeaderValue::from_bytes(value).expect("fixture header parses"),
+                );
+            }
+            assert_eq!(
+                boot_order_etag(Some(&headers), Some("\"body\"".to_string()))
+                    .as_ref()
+                    .map(HeaderValue::as_bytes),
+                expected
+            );
+        }
     }
 }

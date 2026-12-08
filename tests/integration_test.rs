@@ -99,7 +99,20 @@ async fn test_dell_multi_dpu() -> Result<(), anyhow::Error> {
 
 #[tokio::test]
 async fn test_hpe() -> Result<(), anyhow::Error> {
-    run_integration_test("hpe", HPE_PORT).await
+    run_integration_test("hpe", HPE_PORT).await?;
+    // Keep the mock's recorded-header and request-journal contracts in the
+    // normal Cargo suite, using the Python environment prepared above.
+    let output = Command::new(env::temp_dir().join(PYTHON_VENV_DIR).join("bin/python"))
+        .arg("-B")
+        .arg(PathBuf::from(ROOT_DIR).join("tests/redfish_mock_contract_test.py"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "mock contract tests failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -497,6 +510,7 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
     });
     client.patch("Systems/1", moved.clone()).await?;
     assert!(!redfish.is_boot_order_setup(nic).await?);
+
     client.patch("Systems/1", moved).await?;
     let status = redfish.machine_setup_status(Some(nic)).await?;
     assert!(status.diffs.iter().any(|diff| diff.key == "boot_first"
@@ -517,6 +531,7 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
             .await?
     );
 
+    verify_hpe_conditional_boot_writes(redfish, nic).await?;
     redfish
         .set_http_boot_first(nic, libredfish::HttpBootFamily::Ipv6)
         .await?;
@@ -577,9 +592,38 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
     client
         .patch("Systems/1", serde_json::json!({"Boot":{"BootOrder":busy}}))
         .await?;
-    assert!(redfish.set_http_boot_first(ocp, v6).await?.is_none());
+    let before = hpe_patch_requests(redfish).await?.len();
+    assert!(matches!(
+        redfish.set_http_boot_first(ocp, v6).await,
+        Err(libredfish::RedfishError::BootOrderWriteDuringPost)
+    ));
     assert_eq!(redfish.get_system().await?.boot.boot_order, busy);
+    let expected_tag = redfish
+        .get_system()
+        .await?
+        .odata
+        .odata_etag
+        .expect("POST fixture has a revision");
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec![expected_tag]]
+    );
     assert!(!redfish.is_http_boot_first(ocp, v6).await?);
+    // The legacy IPv4 API still reports this refusal as success.
+    let busy_v4 = ["post-test-marker", "Boot002B"];
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({"Boot":{"BootOrder":busy_v4}}),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    assert!(redfish.set_boot_order_dpu_first(nic).await?.is_none());
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[Vec::<String>::new()]
+    );
+    assert_eq!(redfish.get_system().await?.boot.boot_order, busy_v4);
     client
         .patch(
             "Systems/1",
@@ -648,6 +692,364 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
     ));
 
     verify_hpe_ordered_http_options(redfish, nic).await
+}
+
+/// Observe actual attempts so an unchanged array cannot hide an unwanted PATCH.
+async fn hpe_patch_requests(redfish: &dyn Redfish) -> anyhow::Result<Vec<Vec<String>>> {
+    Ok(redfish
+        .std_redfish()
+        .client
+        .get("Systems/1?mockPatchRequests=true")
+        .await?
+        .1)
+}
+
+/// Writes use exactly the last snapshot's revision; no-op and unusable-revision
+/// paths send nothing. IPv4 remains unconditional, including after a conflict.
+async fn verify_hpe_conditional_boot_writes(
+    redfish: &dyn libredfish::Redfish,
+    nic: libredfish::BootInterfaceRef<'_>,
+) -> anyhow::Result<()> {
+    let client = &redfish.std_redfish().client;
+    let saved = redfish.get_system().await?;
+    let v6 = libredfish::HttpBootFamily::Ipv6;
+    // Disk, IPv4 HTTP and IPv6 HTTP for this NIC, respectively.
+    let initial = ["Boot0013", "Boot002B", "Boot002C"];
+    for (case, newer, promoted) in [
+        // The same order can belong to a newer System revision; comparing
+        // only BootOrder is not a substitute for the firmware precondition.
+        (
+            "revision only",
+            initial.to_vec(),
+            vec!["Boot002C", "Boot002B", "Boot0013"],
+        ),
+        // A concurrent writer can add a reference that the old array would lose.
+        (
+            "new reference",
+            vec!["Boot0013", "firmware-added", "Boot002C", "Boot002B"],
+            vec!["Boot002C", "firmware-added", "Boot0013", "Boot002B"],
+        ),
+    ] {
+        client.patch("Systems/1", serde_json::json!({
+            "Boot": {"BootOrder": initial}, "@odata.etag": "W/\"before\"", "@mock.etagHeader": null,
+            "@mock.beforePatch": {"Boot": {"BootOrder": newer}, "@odata.etag": "W/\"after\""}
+        })).await?;
+        let before = hpe_patch_requests(redfish).await?.len();
+        let rejected = redfish.set_http_boot_first(nic, v6).await;
+        assert!(
+            matches!(rejected,
+            Err(libredfish::RedfishError::HTTPErrorCode { status_code, .. })
+                if status_code == reqwest::StatusCode::PRECONDITION_FAILED),
+            "{case}: {rejected:?}"
+        );
+        assert_eq!(redfish.get_system().await?.boot.boot_order, newer, "{case}");
+        assert_eq!(
+            &hpe_patch_requests(redfish).await?[before..],
+            &[vec!["W/\"before\"".to_string()]],
+            "{case}"
+        );
+        redfish.set_http_boot_first(nic, v6).await?;
+        assert_eq!(
+            redfish.get_system().await?.boot.boot_order,
+            promoted,
+            "{case}"
+        );
+    }
+
+    // The last GET must supply the revision even when the order is unchanged.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": initial}, "@odata.etag": "\"first\"",
+                "@mock.afterGet": {"@odata.etag": "\"last\""}
+            }),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec!["\"last\"".to_string()]]
+    );
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002C", "Boot002B", "Boot0013"]
+    );
+
+    for (case, header, body) in [
+        // A transport ETag takes precedence over a stale body annotation.
+        ("header", Some("W/\"header\""), Some("\"body\"")),
+        // A valid header does not require a body annotation.
+        ("header only", Some("\"header-only\""), None),
+        // Redfish also supplies the resource revision in `@odata.etag`.
+        ("body", None, Some("W/\"body\"")),
+    ] {
+        client
+            .patch(
+                "Systems/1",
+                serde_json::json!({
+                    "Boot": {"BootOrder": initial}, "@odata.etag": body, "@mock.etagHeader": header
+                }),
+            )
+            .await?;
+        let (_, served, headers) = client
+            .req::<serde_json::Value, String>(
+                reqwest::Method::GET,
+                "Systems/1",
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+            .await?;
+        let served = served.expect("the System GET has a JSON body");
+        assert!(served.get("@mock.etagHeader").is_none(), "{case}");
+        assert_eq!(served["@odata.etag"], serde_json::json!(body), "{case}");
+        assert_eq!(
+            headers
+                .as_ref()
+                .and_then(|h| h.get(reqwest::header::ETAG))
+                .map(|h| h.to_str().expect("fixture ETag is ASCII")),
+            header,
+            "{case}"
+        );
+        let before = hpe_patch_requests(redfish).await?.len();
+        redfish.set_http_boot_first(nic, v6).await?;
+        assert_eq!(
+            &hpe_patch_requests(redfish).await?[before..],
+            &[vec![header
+                .or(body)
+                .expect("positive case has a revision")
+                .to_string()]],
+            "{case}"
+        );
+        assert_eq!(
+            redfish.get_system().await?.boot.boot_order,
+            ["Boot002C", "Boot002B", "Boot0013"],
+            "{case}"
+        );
+    }
+
+    // HTTP permits opaque non-UTF-8 bytes. The Python peer emits this header
+    // as Latin-1; verify its raw byte and the condition observed on the PATCH.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": initial}, "@odata.etag": "\"body\"",
+                "@mock.etagHeader": "\"\u{ff}\""
+            }),
+        )
+        .await?;
+    let (_, _, headers) = client
+        .req::<serde_json::Value, String>(
+            reqwest::Method::GET,
+            "Systems/1",
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(
+        headers
+            .as_ref()
+            .and_then(|h| h.get(reqwest::header::ETAG))
+            .map(reqwest::header::HeaderValue::as_bytes),
+        Some(b"\"\xff\"".as_slice())
+    );
+    let before = hpe_patch_requests(redfish).await?.len();
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec!["\"\u{ff}\"".to_string()]]
+    );
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002C", "Boot002B", "Boot0013"]
+    );
+
+    for (case, tag) in [
+        // Without a revision, nothing protects the replacement array.
+        ("missing", None),
+        // '*' tests existence, not the specific revision that was read.
+        ("wildcard", Some("*")),
+    ] {
+        client
+            .patch(
+                "Systems/1",
+                serde_json::json!({
+                    "Boot": {"BootOrder": initial}, "@odata.etag": tag, "@mock.etagHeader": null
+                }),
+            )
+            .await?;
+        let before = hpe_patch_requests(redfish).await?.len();
+        assert!(
+            matches!(
+                redfish.set_http_boot_first(nic, v6).await,
+                Err(libredfish::RedfishError::BootOrderRevisionUnavailable)
+            ),
+            "{case}"
+        );
+        assert_eq!(
+            redfish.get_system().await?.boot.boot_order,
+            initial,
+            "{case}"
+        );
+        assert_eq!(hpe_patch_requests(redfish).await?.len(), before, "{case}");
+    }
+    // An unusable revision must not prevent the legacy IPv4 promotion.
+    redfish.set_boot_order_dpu_first(nic).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002B", "Boot0013", "Boot002C"]
+    );
+    // A changing valid revision must not make legacy IPv4 conditional.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": initial}, "@odata.etag": "\"v4-before\"",
+                "@mock.beforePatch": {"@odata.etag": "\"v4-after\""}
+            }),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    redfish.set_boot_order_dpu_first(nic).await?;
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[Vec::<String>::new()]
+    );
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002B", "Boot0013", "Boot002C"]
+    );
+    // An already-correct order needs no PATCH, even without a revision.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": ["Boot002C", "Boot0013"]},
+                "@odata.etag": null, "@mock.etagHeader": null
+            }),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    assert!(redfish.set_http_boot_first(nic, v6).await?.is_none());
+    assert_eq!(hpe_patch_requests(redfish).await?.len(), before);
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002C", "Boot0013"]
+    );
+    // A separate revision read after the final order read would incorrectly
+    // authorize the old array with this newer tag and lose firmware's addition.
+    let newer = ["Boot0013", "firmware-added", "Boot002C"];
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": initial}, "@odata.etag": "\"paired\"",
+                "@mock.afterGet": {"@mock.afterGet": {
+                    "Boot": {"BootOrder": newer}, "@odata.etag": "\"newer\""
+                }}
+            }),
+        )
+        .await?;
+    assert!(matches!(redfish.set_http_boot_first(nic, v6).await,
+        Err(libredfish::RedfishError::HTTPErrorCode { status_code, .. })
+            if status_code == reqwest::StatusCode::PRECONDITION_FAILED));
+    assert_eq!(redfish.get_system().await?.boot.boot_order, newer);
+
+    // Endpoint-wide custom headers must not supply an alternative revision to
+    // the one protecting this write. Exercise the public client constructor.
+    let custom = libredfish::RedfishClientPool::builder()
+        .danger_accept_invalid_certs()
+        .build()?
+        .create_client_with_vendor(
+            libredfish::Endpoint {
+                host: client.host().to_string(),
+                ..Default::default()
+            },
+            RedfishVendor::Hpe,
+            vec![(reqwest::header::IF_MATCH, "*".to_string())],
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": initial}, "@odata.etag": "\"exclusive\""
+            }),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    custom.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec!["\"exclusive\"".to_string()]]
+    );
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002C", "Boot002B", "Boot0013"]
+    );
+
+    for (status, body, post_refusal) in [
+        // Preserve the authoritative status even when its body names POST.
+        (
+            412,
+            serde_json::json!({"error":{"code":"iLO.2.15.UnableToModifyDuringSystemPOST"}}),
+            false,
+        ),
+        // Prose mentioning POST is not the refusal's message identifier.
+        (
+            401,
+            serde_json::json!({"error":{"message":"UnableToModifyDuringSystemPOST is unrelated"}}),
+            false,
+        ),
+        // Real Redfish errors can carry the identifier only in extended info.
+        (
+            400,
+            serde_json::json!({"error":{"code":"Base.1.GeneralError", "@Message.ExtendedInfo":[{"MessageId":"iLO.2.15.UnableToModifyDuringSystemPOST"}]}}),
+            true,
+        ),
+    ] {
+        client
+            .patch(
+                "Systems/1",
+                serde_json::json!({
+                    "Boot": {"BootOrder": initial}, "@odata.etag": "\"error\"",
+                    "@mock.patchResponse": {"status": status, "body": body}
+                }),
+            )
+            .await?;
+        let error = redfish
+            .set_http_boot_first(nic, v6)
+            .await
+            .expect_err("firmware refusal is an error");
+        if post_refusal {
+            assert!(matches!(
+                error,
+                libredfish::RedfishError::BootOrderWriteDuringPost
+            ));
+        } else {
+            assert!(
+                matches!(error, libredfish::RedfishError::HTTPErrorCode { status_code, .. } if status_code.as_u16() == status)
+            );
+        }
+        assert_eq!(redfish.get_system().await?.boot.boot_order, initial);
+    }
+    // Restore the caller's order and body revision, with no synthetic header.
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": saved.boot.boot_order}, "@odata.etag": saved.odata.odata_etag,
+                "@mock.etagHeader": null
+            }),
+        )
+        .await?;
+    Ok(())
 }
 
 /// The collection may include duplicates and firmware can reorder them while
@@ -778,7 +1180,12 @@ async fn verify_hpe_ordered_http_options(
             "Systems/1",
             serde_json::json!({
                 "Boot": {"BootOrder": ["Boot002C", "Boot002A"]},
-                "@mock.afterGet": {"Boot": {"BootOrder": ["Boot0013", "Boot002C", "Boot002A"]}}
+                "@odata.etag": "\"discovery-first\"", "@mock.etagHeader": null,
+                "@mock.afterGet": {
+                    "Boot": {"BootOrder": ["Boot0013", "Boot002C", "Boot002A"]},
+                    "@odata.etag": "\"discovery-second\"",
+                    "@mock.afterGet": {"@odata.etag": "\"discovery-final\""}
+                }
             }),
         )
         .await?;
@@ -786,6 +1193,10 @@ async fn verify_hpe_ordered_http_options(
     assert_eq!(
         redfish.get_system().await?.boot.boot_order,
         ["Boot002A", "Boot002C", "Boot0013"]
+    );
+    assert_eq!(
+        hpe_patch_requests(redfish).await?.last(),
+        Some(&vec!["\"discovery-final\"".to_string()])
     );
     client
         .patch(
@@ -856,6 +1267,7 @@ async fn verify_hpe_ordered_http_options(
     let system = &expanded["Members"][0];
     assert_eq!(system["Boot"]["BootOrder"], serde_json::json!(["Boot002C"]));
     assert!(system.get("@mock.afterGet").is_none());
+    assert!(system.get("@mock.etagHeader").is_none());
     assert_eq!(redfish.get_system().await?.boot.boot_order, ["Boot002C"]);
     assert_eq!(redfish.get_system().await?.boot.boot_order, ["Boot0013"]);
 

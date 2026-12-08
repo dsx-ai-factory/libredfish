@@ -64,6 +64,17 @@ pub enum RedfishError {
     #[error("Firmware boot order changed during discovery; no boot order was written")]
     BootOrderChanged,
 
+    /// The System read did not supply a usable revision for an IPv6 write.
+    /// No PATCH was sent. This persists if firmware never supplies a usable ETag;
+    /// reread before retrying, without resetting the host.
+    #[error("System revision is unavailable; no boot order was written")]
+    BootOrderRevisionUnavailable,
+
+    /// iLO refused the IPv6 PATCH during POST. Read the order on a later poll
+    /// before retrying; this does not indicate that a reboot should be requested.
+    #[error("iLO refused the boot-order write during POST")]
+    BootOrderWriteDuringPost,
+
     #[error("UnnecessaryOperation such as trying to turn on a machine that is already on.")]
     UnnecessaryOperation,
 

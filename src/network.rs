@@ -496,6 +496,9 @@ pub struct RedfishHttpClient {
     http_client: HttpClient,
     custom_headers: Vec<(HeaderName, String)>,
     retry_mutations: bool,
+    // Set only on the private clone used for a snapshot-conditional PATCH.
+    // Keep opaque header bytes and its 412 handling out of legacy calls.
+    snapshot_etag: Option<HeaderValue>,
 }
 
 impl RedfishHttpClient {
@@ -509,6 +512,7 @@ impl RedfishHttpClient {
             http_client,
             custom_headers,
             retry_mutations: true,
+            snapshot_etag: None,
         }
     }
 
@@ -530,6 +534,23 @@ impl RedfishHttpClient {
         client.endpoint.user = None;
         client.endpoint.password = None;
         client.get(api).await
+    }
+
+    /// Give one conditional write sole ownership of If-Match. Appending an
+    /// endpoint-wide condition would allow a revision other than this snapshot.
+    pub(crate) async fn patch_with_etag<T>(
+        &self,
+        api: &str,
+        body: T,
+        etag: HeaderValue,
+    ) -> Result<StatusCode, RedfishError>
+    where
+        T: Serialize + ::std::fmt::Debug,
+    {
+        let mut client = self.clone();
+        client.custom_headers.retain(|(name, _)| name != IF_MATCH);
+        client.snapshot_etag = Some(etag);
+        client.patch(api, body).await.map(|(status, _)| status)
     }
 
     pub async fn get<T>(&self, api: &str) -> Result<(StatusCode, T), RedfishError>
@@ -793,6 +814,9 @@ impl RedfishHttpClient {
         }
 
         req_b = apply_custom_headers(req_b, custom_headers, &url)?;
+        if let Some(etag) = &self.snapshot_etag {
+            req_b = req_b.header(IF_MATCH, etag);
+        }
 
         if let Some(user) = &self.endpoint.user {
             req_b = req_b.basic_auth(user, self.endpoint.password.as_ref());
@@ -825,13 +849,22 @@ impl RedfishHttpClient {
         }
 
         // read the body even if not status 2XX, because BMCs give useful error messages as JSON
-        let response_body = response
-            .text()
-            .await
-            .map_err(|e| RedfishError::NetworkError {
-                url: url.clone(),
-                source: e,
-            })?;
+        let response_body = match response.text().await {
+            Ok(body) => body,
+            // Snapshot writes preserve a known 412 instead of retrying a stale
+            // PATCH. Legacy callers retain their transport error/retry policy.
+            Err(_)
+                if self.snapshot_etag.is_some()
+                    && status_code == StatusCode::PRECONDITION_FAILED =>
+            {
+                return Err(RedfishError::HTTPErrorCode {
+                    url,
+                    status_code,
+                    response_body: "precondition response body could not be read".to_string(),
+                });
+            }
+            Err(source) => return Err(RedfishError::NetworkError { url, source }),
+        };
         debug!(
             "RX {status_code} {}",
             truncate(&redact_sensitive_fields(&response_body), 1500)
@@ -1057,7 +1090,11 @@ fn system_ids_for_bios_probe<'a>(
 }
 
 fn truncate(s: &str, len: usize) -> &str {
-    &s[..len.min(s.len())]
+    let mut end = len.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Redacts known sensitive JSON fields for safe logging.
@@ -1111,12 +1148,20 @@ fn redact_sensitive_fields(body: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
 
+    /// Log truncation must not panic before the caller receives a firmware error.
     #[test]
     fn test_truncate() {
         assert_eq!(truncate("", 1500), "");
 
         let big = "a".repeat(2000);
         assert_eq!(truncate(&big, 1500).len(), 1500);
+
+        // The log limit can fall inside a firmware message's multibyte character.
+        let body = format!("{}🦀tail", "a".repeat(1499));
+        for (limit, expected_len) in [(1500, 1499), (1503, 1503), (usize::MAX, body.len())] {
+            assert_eq!(truncate(&body, limit), &body[..expected_len]);
+        }
+        assert!(body.ends_with("🦀tail"), "only the log view is shortened");
     }
 
     #[test]

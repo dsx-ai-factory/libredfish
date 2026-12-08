@@ -934,8 +934,15 @@ pub trait Redfish: Send + Sync + 'static {
     /// [`RedfishError::MissingBootOption`] rather than inserting one. If the order changes
     /// during discovery, HPE retries once with fresh options. A second change returns
     /// [`RedfishError::BootOrderChanged`] without writing: poll again, without a reboot.
-    /// HPE can return success without changing the order during POST: check [`Self::is_http_boot_first`]
-    /// and retry once POST has finished. The IPv4 default delegates to the backend's
+    /// HPE IPv6 writes require the final System read's revision. A missing or unusable
+    /// revision returns [`RedfishError::BootOrderRevisionUnavailable`] without a PATCH.
+    /// A failed PATCH precondition returns [`RedfishError::HTTPErrorCode`] with status 412;
+    /// an iLO POST refusal returns [`RedfishError::BootOrderWriteDuringPost`]. Reread
+    /// with [`Self::is_http_boot_first`] before retrying; neither error calls for a
+    /// reboot. A 412 can also follow a transport retry of an already-applied write.
+    /// HPE IPv4 keeps its unconditional write and can report success on POST refusal:
+    /// check [`Self::is_http_boot_first`] and retry once POST has finished.
+    /// The IPv4 default delegates to the backend's
     /// existing order setter; unsupported IPv6 returns [`RedfishError::NotSupported`].
     fn set_http_boot_first<'a>(
         &'a self,

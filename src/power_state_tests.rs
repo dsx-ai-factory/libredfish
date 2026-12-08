@@ -174,7 +174,7 @@ async fn serve(
                         })
                         .to_string(),
                     )
-                } else if first == GET_REQUEST {
+                } else if first == GET_REQUEST || first == "PATCH /redfish/v1/Systems/1 HTTP/1.1" {
                     (status, system.to_string())
                 } else if let (ACCOUNTS_REQUEST, Some(accounts)) = (first.as_str(), &accounts) {
                     (status, accounts.to_string())
@@ -334,6 +334,73 @@ async fn mutation_retry_opt_out_preserves_get_retry() {
     })
     .await
     .expect("GET retry completes within its watchdog");
+}
+
+/// Snapshot writes preserve a known 412 without replaying it. Ordinary PATCHes
+/// retain both the default retry and the opted-out transport error.
+#[tokio::test]
+async fn truncated_precondition_response_is_not_retried() {
+    for (conditional, retry, expected_requests) in [
+        // The new setter must return the known precondition failure immediately.
+        (true, true, 1),
+        // A legacy call still retries a truncated response, then receives 412.
+        (false, true, 2),
+        // Opting out still exposes the original body-read error to its caller.
+        (false, false, 1),
+    ] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let request = "PATCH /redfish/v1/Systems/1 HTTP/1.1";
+            let pool = if retry {
+                pool()
+            } else {
+                pool().without_mutation_retries()
+            };
+            let (standard, mut server) = client_with_transport(
+                json!({"error":{"code":"Base.1.PreconditionFailed"}}),
+                412,
+                pool,
+                Some(request),
+            )
+            .await;
+            let body = json!({"Boot":{"BootOrder":["HTTP", "Disk"]}});
+            let result = if conditional {
+                standard
+                    .client
+                    .patch_with_etag(
+                        "Systems/1",
+                        body.clone(),
+                        reqwest::header::HeaderValue::from_static("\"snapshot\""),
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                standard
+                    .client
+                    .patch("Systems/1", body.clone())
+                    .await
+                    .map(|_| ())
+            };
+            let error = result.expect_err("the write does not succeed");
+            if conditional || retry {
+                assert!(
+                    matches!(error, RedfishError::HTTPErrorCode { status_code, .. }
+                    if status_code == reqwest::StatusCode::PRECONDITION_FAILED)
+                );
+            } else {
+                assert!(matches!(error, RedfishError::NetworkError { source, .. } if !source.is_timeout()));
+            }
+            assert_eq!(
+                *server
+                    .requests
+                    .lock()
+                    .expect("request journal is available"),
+                vec![(request.to_string(), body); expected_requests]
+            );
+            server.finish().await;
+        })
+        .await
+        .expect("truncated precondition test completes within its watchdog");
+    }
 }
 
 #[tokio::test]
