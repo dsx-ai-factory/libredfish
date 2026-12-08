@@ -974,7 +974,7 @@ impl Bmc {
                     .unwrap_or(key)
                     .starts_with("SecurityDeviceSupport")
             })
-            .and_then(|(_, value)| value.as_str());
+            .map(|(_, value)| value.as_str().unwrap_or_default());
 
         if let Some(val) = tpm_value {
             if val == EnabledDisabled::Enabled.to_string()
@@ -1694,6 +1694,19 @@ mod tests {
             changed,
             HashMap::from([("IPv4HTTPSupport".to_string(), json!("Enabled"))])
         );
+    }
+
+    #[test]
+    fn machine_setup_rejects_a_security_device_support_that_is_not_a_string() {
+        let attrs = json!({
+            "IPv4HTTPSupport": "Disabled",
+            "SecurityDeviceSupport": null
+        });
+
+        assert!(Bmc::changed_machine_setup_attrs(
+            attrs.as_object().expect("BIOS attributes object")
+        )
+        .is_err());
     }
 
     #[test]
