@@ -1,5 +1,5 @@
 {
-    "match_request_body_contains": "[\"Boot0025\", \"post-test-marker\"]",
+    "match_request_body_contains": ["[\"Boot0025\", \"post-test-marker\"]", "[\"Boot002B\", \"post-test-marker\"]"],
     "status": 400,
     "headers": {"Content-Type": "application/json"},
     "body": "{\"error\":{\"code\":\"iLO.2.15.UnableToModifyDuringSystemPOST\"}}"

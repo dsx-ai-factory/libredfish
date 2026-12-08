@@ -178,13 +178,19 @@ class RfMockupServer(BaseHTTPRequestHandler):
 
     patchedLinks = dict()
     afterGetUpdates = dict()
+    beforePatchUpdates = dict()
+    patchRequests = dict()
 
     def apply_patch(self, fpath, payload, updates):
-        # A test PATCH can stage another patch for the next direct GET. Keep
-        # this control data out of resources returned by collection expansion.
+        # Stage a firmware update after the next direct GET or before the next
+        # PATCH's precondition check. Revisions advance only when fixtures say so.
+        # These directives never become resource properties.
         after_read = updates.pop("@mock.afterGet", None)
         if after_read is not None:
             self.afterGetUpdates[fpath] = after_read
+        before_write = updates.pop("@mock.beforePatch", None)
+        if before_write is not None:
+            self.beforePatchUpdates[fpath] = before_write
         dict_merge(payload, updates)
         self.patchedLinks[fpath] = payload
 
@@ -194,6 +200,8 @@ class RfMockupServer(BaseHTTPRequestHandler):
         # the stored resource that a later staged update will use.
         data = copy.deepcopy(payload)
         data.pop("@Redfish.Copyright", None)
+        data.pop("@mock.etagHeader", None)
+        data.pop("@mock.patchResponse", None)
         if "EventService/Subscriptions" in path and data.get("HttpHeaders") is not None:
             data["HttpHeaders"] = []
         return data
@@ -240,7 +248,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
         else:
             time.sleep(float(self.server.responseTime))
 
-    def send_header_file(self, fpath):
+    def send_header_file(self, fpath, skip_etag=False):
         """send_header_file
 
         :param fpath:
@@ -249,8 +257,22 @@ class RfMockupServer(BaseHTTPRequestHandler):
             d = json.load(headers_data)
         if isinstance(d.get("GET"), dict):
             for k, v in d["GET"].items():
-                if k.lower() not in dont_send:
+                if k.lower() not in dont_send and not (skip_etag and k.lower() == "etag"):
                     self.send_header(k, v)
+
+    def etag_headers(self, path, payload):
+        # An explicit null suppresses the header, not the body's resource revision.
+        # Otherwise use a recorded header; do not synthesize one for every vendor.
+        if "@mock.etagHeader" in payload:
+            etag = payload["@mock.etagHeader"]
+            return [] if etag is None else [etag]
+        headers_path = self.construct_path(path, "headers.json")
+        if self.server.headers and os.path.isfile(headers_path):
+            with open(headers_path) as headers_data:
+                headers = json.load(headers_data).get("GET", {})
+            if isinstance(headers, dict):
+                return [v for k, v in headers.items() if k.lower() == "etag"]
+        return []
 
     def send_response_file(self, fpath):
         """send_response_file
@@ -589,6 +611,18 @@ class RfMockupServer(BaseHTTPRequestHandler):
         scheme, netloc, path, params, query, fragment = urlparse(self.path)
         query_pieces = parse_qs(query, keep_blank_values=True)
 
+        # A separate test-only view observes actual PATCH attempts without
+        # adding request history or private fixture controls to Redfish bodies.
+        if "mockPatchRequests" in query_pieces:
+            journal_path = self.construct_path(path, "index.json")
+            data = json.dumps(self.patchRequests.get(journal_path, [])).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", len(data))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         self.try_to_sleep("GET", self.path)
 
         # Handle custom responses written to custom.json
@@ -623,12 +657,17 @@ class RfMockupServer(BaseHTTPRequestHandler):
             # end headers here (always end headers after response)
             self.send_response(200)
             if self.server.headers and (os.path.isfile(fpath_headers)):
-                self.send_header_file(fpath_headers)
+                self.send_header_file(fpath_headers, skip_etag=True)
             else:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("OData-Version", "4.0")
 
             output_data = self.read_projection(path, payload)
+            # Match the revision this response exposes, before any staged
+            # firmware update. Tests may exercise a header without a body tag.
+            # Preserve repeated recorded fields so clients can reject ambiguity.
+            for etag in self.etag_headers(self.path, payload):
+                self.send_header("ETag", etag)
 
             # Query evaluate
             if output_data.get("Members") is not None:
@@ -723,6 +762,39 @@ class RfMockupServer(BaseHTTPRequestHandler):
 
         if data_received:
             logger.info("   PATCH: Data: {}".format(data_received))
+
+            fpath = self.construct_path(self.path, "index.json")
+            self.patchRequests.setdefault(fpath, []).append(self.headers.get_all("If-Match", []))
+            success, payload = self.get_cached_link(fpath)
+            if success:
+                # Unsupported methods win over preconditions and must not
+                # consume a resource's staged firmware update.
+                if payload.get("Members") is not None:
+                    self.send_response(405)
+                    self.end_headers()
+                    return
+                before_write = self.beforePatchUpdates.pop(fpath, None)
+                if before_write is not None:
+                    self.apply_patch(fpath, payload, before_write)
+                etags = self.etag_headers(self.path, payload)
+                if not etags:
+                    etags = [payload.get("@odata.etag")]
+                conditions = self.headers.get_all("If-Match", [])
+                if conditions and conditions != ["*"] and (len(etags) != 1 or conditions != etags):
+                    self.send_response(412)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                # This response is served only after the real precondition
+                # succeeds; tests can distinguish error-code precedence.
+                response = payload.pop("@mock.patchResponse", None)
+                if response is not None:
+                    data = json.dumps(response["body"]).encode()
+                    self.send_response(response["status"])
+                    self.send_header("Content-Length", len(data))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
 
             # If a canned PATCH response file exists at the resource path
             # (patch_response.json), use it instead of the default merge+204.
@@ -938,6 +1010,8 @@ class RfMockupServer(BaseHTTPRequestHandler):
             if success and parentData.get("Members") is not None:
                 self.patchedLinks[fpath] = "404"
                 self.afterGetUpdates.pop(fpath, None)
+                self.beforePatchUpdates.pop(fpath, None)
+                self.patchRequests.pop(fpath, None)
                 parentData["Members"] = [x for x in parentData["Members"] if not x["@odata.id"] == self.path]
                 parentData["Members@odata.count"] = len(parentData["Members"])
                 self.patchedLinks[parent_path] = parentData
