@@ -915,6 +915,8 @@ pub trait Redfish: Send + Sync + 'static {
     /// HPE checks the active boot-environment settings, not the pending settings or
     /// the selected NIC. The IPv4 default retains the backend's [`Self::is_bios_setup`]
     /// semantics; unsupported IPv6 returns [`RedfishError::NotSupported`].
+    /// HPE IPv6 reports an absent or null active `HttpSupport` as not ready;
+    /// IPv4 retains its missing-key error. Other BIOS parse errors still propagate.
     fn is_bios_setup_for_http_boot<'a>(
         &'a self,
         boot_interface: Option<BootInterfaceRef<'a>>,
@@ -931,9 +933,13 @@ pub trait Redfish: Send + Sync + 'static {
     /// Request that the selected NIC's HTTP option come first. HPE promotes the
     /// earliest eligible reference already in `BootOrder`. An eligible first
     /// reference needs no write; no eligible listed reference yields
-    /// [`RedfishError::MissingBootOption`] rather than inserting one. If the order changes
-    /// during discovery, HPE retries once with fresh options. A second change returns
+    /// [`RedfishError::MissingBootOption`] rather than inserting one. If the order, or
+    /// for IPv6 the System revision, changes during discovery, HPE retries once with
+    /// fresh options. This also revalidates an initially eligible first reference.
+    /// A second change returns
     /// [`RedfishError::BootOrderChanged`] without writing: poll again, without a reboot.
+    /// Independent BootOptions changes not reflected in the System revision are not
+    /// detected by this check; the separate resources are not read atomically.
     /// HPE IPv6 writes require the final System read's revision. A missing or unusable
     /// revision returns [`RedfishError::BootOrderRevisionUnavailable`] without a PATCH.
     /// A failed PATCH precondition returns [`RedfishError::HTTPErrorCode`] with status 412;

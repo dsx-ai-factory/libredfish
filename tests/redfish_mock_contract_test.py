@@ -28,6 +28,7 @@ class MockContractTests(unittest.TestCase):
         self.handler.afterGetUpdates = {}
         self.handler.beforePatchUpdates = {}
         self.handler.patchRequests = {}
+        self.handler.getRequests = []
         self.handler.try_to_sleep = Mock()
         self.handler.send_response = Mock()
         self.handler.send_header = Mock()
@@ -89,6 +90,28 @@ class MockContractTests(unittest.TestCase):
                 self.handler.wfile = io.BytesIO()
                 self.handler.do_GET()
                 self.assertEqual(json.loads(self.handler.wfile.getvalue()), [["*"]])
+
+    def test_get_journal_does_not_consume_staged_changes(self):
+        """Reading the observer must neither record itself nor advance firmware state."""
+        (self.resource / "index.json").write_text('{"Name":"before"}')
+        path = str(self.resource / "index.json")
+        self.handler.afterGetUpdates[path] = {"Name": "after"}
+        # Observe before and after the actual GET, with both URL spellings.
+        for suffix in ("?mockGetRequests=true", "/?mockGetRequests=true"):
+            self.handler.path = "/redfish/v1/Systems/1" + suffix
+            self.handler.wfile = io.BytesIO()
+            self.handler.do_GET()
+            self.assertEqual(json.loads(self.handler.wfile.getvalue()), [])
+            self.assertIn(path, self.handler.afterGetUpdates)
+        self.handler.path = "/redfish/v1/Systems/1/"
+        self.handler.wfile = io.BytesIO()
+        self.handler.do_GET()
+        self.assertEqual(json.loads(self.handler.wfile.getvalue())["Name"], "before")
+        self.handler.path = "/redfish/v1/Systems/1?mockGetRequests=true"
+        self.handler.wfile = io.BytesIO()
+        self.handler.do_GET()
+        self.assertEqual(json.loads(self.handler.wfile.getvalue()), ["Systems/1"])
+        self.assertEqual(self.handler.patchedLinks[path]["Name"], "after")
 
 
 if __name__ == "__main__":

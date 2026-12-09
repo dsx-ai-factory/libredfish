@@ -174,7 +174,11 @@ impl Bmc {
             .req::<ComputerSystem, String>(Method::GET, &url, None, None, None, Vec::new())
             .await?;
         let system = system.ok_or(RedfishError::NoContent)?;
-        let etag = boot_order_etag(headers.as_ref(), system.odata.odata_etag);
+        // Malformed values are unavailable revisions, not distinct versions.
+        // Select the authoritative source before validating; a bad header must
+        // not permit a fallback to an otherwise valid body annotation.
+        let etag = boot_order_etag(headers.as_ref(), system.odata.odata_etag)
+            .filter(|tag| is_single_entity_tag(tag.as_bytes()));
         Ok(BootOrderSnapshot {
             order: system.boot.boot_order,
             etag,
@@ -765,14 +769,21 @@ impl Redfish for Bmc {
             let mut snapshot = self.boot_order_snapshot().await?;
             let mut selection = self.http_boot_position(&mac, family, &snapshot.order).await;
             let mut refreshed = self.boot_order_snapshot().await?;
-            if refreshed.order != snapshot.order {
+            // iLO can change option eligibility without changing BootOrder.
+            // A new System revision means the IPv6 scan may be stale. Preserve
+            // the legacy IPv4 rule, which compares only the order.
+            if refreshed.order != snapshot.order
+                || (family == HttpBootFamily::Ipv6 && refreshed.etag != snapshot.etag)
+            {
                 // iLO may also have replaced or disabled members. Discard the
                 // entire lookup, including a read error from the old inventory.
                 snapshot = refreshed;
                 selection = self.http_boot_position(&mac, family, &snapshot.order).await;
                 refreshed = self.boot_order_snapshot().await?;
-                if refreshed.order != snapshot.order {
-                    // No PATCH was sent. Leave a moving order alone until a later poll.
+                if refreshed.order != snapshot.order
+                    || (family == HttpBootFamily::Ipv6 && refreshed.etag != snapshot.etag)
+                {
+                    // No PATCH was sent. Wait for a stable snapshot on a later poll.
                     return Err(RedfishError::BootOrderChanged);
                 }
             }
@@ -789,7 +800,6 @@ impl Redfish for Bmc {
             let result = if family == HttpBootFamily::Ipv6 {
                 let etag = refreshed
                     .etag
-                    .filter(|tag| is_single_entity_tag(tag.as_bytes()))
                     .ok_or(RedfishError::BootOrderRevisionUnavailable)?;
                 self.s
                     .client
@@ -944,7 +954,7 @@ impl Bmc {
         }
 
         let bios = self.s.bios_attributes().await?;
-        let (dhcpv4, http_support) = Self::parse_uefi_nic_boot(&bios)?;
+        let (dhcpv4, http_support) = Self::parse_uefi_nic_boot(&bios, family)?;
         if family == HttpBootFamily::Ipv6 {
             for (key, expected) in IPV6_BOOT_ENVIRONMENT {
                 // An unreported policy is not evidence that IPv6 is ready.
@@ -1201,7 +1211,10 @@ impl Bmc {
             .map(|_status_code| ())
     }
 
-    fn parse_uefi_nic_boot(bios: &Value) -> Result<(EnabledDisabled, String), RedfishError> {
+    fn parse_uefi_nic_boot(
+        bios: &Value,
+        family: HttpBootFamily,
+    ) -> Result<(EnabledDisabled, String), RedfishError> {
         let dhcpv4 = bios
             .get("Dhcpv4")
             .and_then(|v| v.as_str())
@@ -1216,14 +1229,21 @@ impl Bmc {
                 url: "bios".to_string(),
             })?;
 
-        let http_support = bios
-            .get("HttpSupport")
-            .and_then(|v| v.as_str())
-            .ok_or(RedfishError::MissingKey {
-                key: "HttpSupport".to_string(),
-                url: "bios".to_string(),
-            })?
-            .to_string();
+        let http_support = match bios.get("HttpSupport") {
+            Some(Value::String(value)) => value.clone(),
+            // diff_bios_bmc_attr turns this value into a difference from Auto,
+            // so IPv6 readiness stays false and setup can attempt repair.
+            // IPv4 retains its missing-key error.
+            None | Some(Value::Null) if family == HttpBootFamily::Ipv6 => {
+                "Not provided".to_string()
+            }
+            _ => {
+                return Err(RedfishError::MissingKey {
+                    key: "HttpSupport".to_string(),
+                    url: "bios".to_string(),
+                });
+            }
+        };
 
         Ok((dhcpv4, http_support))
     }
@@ -1548,6 +1568,46 @@ impl Bmc {
         );
         let (_status_code, body) = self.s.client.get(&url).await?;
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod bios_tests {
+    use super::Bmc;
+    use crate::{HttpBootFamily, RedfishError};
+
+    /// Unknown HTTP support is repairable only for IPv6; malformed non-null
+    /// values remain errors and reported strings keep their actual value.
+    #[test]
+    fn http_support_preserves_absence_and_parse_errors() {
+        for (family, value, expected) in [
+            // JSON null has no reported setting, just like an omitted key.
+            (
+                HttpBootFamily::Ipv6,
+                serde_json::Value::Null,
+                Some("Not provided"),
+            ),
+            // The legacy family keeps its error for the same input.
+            (HttpBootFamily::Ipv4, serde_json::Value::Null, None),
+            // Present malformed data must not become repairable absence.
+            (HttpBootFamily::Ipv6, serde_json::json!(17), None),
+            // A non-ready value must not be replaced with the expected Auto.
+            (
+                HttpBootFamily::Ipv6,
+                serde_json::json!("Disabled"),
+                Some("Disabled"),
+            ),
+        ] {
+            let bios = serde_json::json!({"Dhcpv4": "Enabled", "HttpSupport": value});
+            let result = Bmc::parse_uefi_nic_boot(&bios, family);
+            match expected {
+                Some(value) => assert_eq!(result.expect("valid BIOS setting").1, value),
+                None => assert!(
+                    matches!(&result, Err(RedfishError::MissingKey { key, .. }) if key == "HttpSupport"),
+                    "{family:?}/{bios}: {result:?}"
+                ),
+            }
+        }
     }
 }
 
