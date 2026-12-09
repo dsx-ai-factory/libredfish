@@ -477,16 +477,19 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
 
     // Pending settings are already correct. Until both active BIOS keys
     // converge, a post-reboot poll must not advance provisioning.
-    for (environment, assignment, ready) in [
-        ("IPv4", "Automatic", false),
-        ("Auto", "Manual", false),
-        ("Auto", "Automatic", true),
+    for (environment, assignment, http, ready) in [
+        ("IPv4", "Automatic", "Auto", false),
+        ("Auto", "Manual", "Auto", false),
+        // A reported but disabled HTTP setting is still not ready.
+        ("Auto", "Automatic", "Disabled", false),
+        ("Auto", "Automatic", "Auto", true),
     ] {
         client
             .patch(
                 "Systems/1/Bios/",
                 serde_json::json!({"Attributes": {
-                    "PrebootNetworkEnvPolicy": environment, "Ipv6ConfigPolicy": assignment
+                    "PrebootNetworkEnvPolicy": environment, "Ipv6ConfigPolicy": assignment,
+                    "HttpSupport": http
                 }}),
             )
             .await?;
@@ -495,9 +498,95 @@ async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Resu
                 .is_bios_setup_for_http_boot(Some(nic), libredfish::HttpBootFamily::Ipv6)
                 .await?,
             ready,
-            "{environment}/{assignment}"
+            "{environment}/{assignment}/{http}"
         );
     }
+    // An absent active HttpSupport must report drift, not prevent the IPv6
+    // setup caller from reaching repair. Keep the legacy IPv4 parse error.
+    let (_, mut active): (_, serde_json::Value) = client.get("Systems/1/Bios/").await?;
+    active["Attributes"]
+        .as_object_mut()
+        .expect("BIOS attributes")
+        .remove("HttpSupport");
+    // PATCH merges objects in the fixture; clear the map before replacing it
+    // so HttpSupport is genuinely absent rather than inherited from defaults.
+    client
+        .patch("Systems/1/Bios/", serde_json::json!({"Attributes": null}))
+        .await?;
+    client
+        .patch(
+            "Systems/1/Bios/",
+            serde_json::json!({"Attributes": active["Attributes"]}),
+        )
+        .await?;
+    let (_, served): (_, serde_json::Value) = client.get("Systems/1/Bios/").await?;
+    assert_eq!(served["Attributes"], active["Attributes"]);
+    let status = redfish.is_bios_setup(Some(nic)).await;
+    assert!(
+        matches!(&status,
+        Err(libredfish::RedfishError::MissingKey { key, .. }) if key == "HttpSupport"),
+        "{status:?}"
+    );
+    assert!(
+        !redfish
+            .is_bios_setup_for_http_boot(Some(nic), libredfish::HttpBootFamily::Ipv6)
+            .await?
+    );
+
+    // Staging a repair does not make active BIOS ready until firmware applies it.
+    client
+        .patch(
+            settings,
+            serde_json::json!({"Attributes": {"HttpSupport": "Disabled"}}),
+        )
+        .await?;
+    redfish
+        .machine_setup_for_http_boot(
+            Some(nic),
+            &profiles,
+            BiosProfileType::Performance,
+            &profiles,
+            libredfish::HttpBootFamily::Ipv6,
+        )
+        .await?;
+    let (_, staged): (_, serde_json::Value) = client.get(settings).await?;
+    assert_eq!(staged["Attributes"]["HttpSupport"], "Auto");
+    let (_, served): (_, serde_json::Value) = client.get("Systems/1/Bios/").await?;
+    assert_eq!(served["Attributes"], active["Attributes"]);
+    assert!(
+        !redfish
+            .is_bios_setup_for_http_boot(Some(nic), libredfish::HttpBootFamily::Ipv6)
+            .await?
+    );
+    // A null Dhcpv4 must still fail while HttpSupport is absent; an early
+    // not-ready result for HttpSupport must not hide the other parse error.
+    client
+        .patch(
+            "Systems/1/Bios/",
+            serde_json::json!({"Attributes": {"Dhcpv4": null}}),
+        )
+        .await?;
+    let status = redfish
+        .is_bios_setup_for_http_boot(Some(nic), libredfish::HttpBootFamily::Ipv6)
+        .await;
+    assert!(
+        matches!(&status,
+        Err(libredfish::RedfishError::MissingKey { key, .. }) if key == "Dhcpv4"),
+        "{status:?}"
+    );
+    // Restore Dhcpv4 and simulate firmware applying the pending HTTP setting.
+    client
+        .patch(
+            "Systems/1/Bios/",
+            serde_json::json!({"Attributes": {"Dhcpv4": "Enabled", "HttpSupport": "Auto"}}),
+        )
+        .await?;
+    assert!(
+        redfish
+            .is_bios_setup_for_http_boot(Some(nic), libredfish::HttpBootFamily::Ipv6)
+            .await?
+    );
+
     redfish.set_boot_order_dpu_first(nic).await?;
     let ipv4_order = redfish.get_system().await?.boot.boot_order;
     assert_eq!(ipv4_order.first().map(String::as_str), Some("Boot002B"));
@@ -704,6 +793,20 @@ async fn hpe_patch_requests(redfish: &dyn Redfish) -> anyhow::Result<Vec<Vec<Str
         .1)
 }
 
+/// Observe the System reads bracketing each collection scan, so a final
+/// result alone cannot hide a cached collection or a premature confirmation.
+async fn hpe_discovery_requests(redfish: &dyn libredfish::Redfish) -> anyhow::Result<Vec<String>> {
+    let (_, requests): (_, Vec<String>) = redfish
+        .std_redfish()
+        .client
+        .get("Systems/1?mockGetRequests=true")
+        .await?;
+    Ok(requests
+        .into_iter()
+        .filter(|path| path == "Systems/1" || path == "Systems/1/BootOptions")
+        .collect())
+}
+
 /// Writes use exactly the last snapshot's revision; no-op and unusable-revision
 /// paths send nothing. IPv4 remains unconditional, including after a conflict.
 async fn verify_hpe_conditional_boot_writes(
@@ -756,7 +859,8 @@ async fn verify_hpe_conditional_boot_writes(
         );
     }
 
-    // The last GET must supply the revision even when the order is unchanged.
+    // Revision-only changes trigger rediscovery; the confirmed revision must
+    // then protect the replacement order.
     client
         .patch(
             "Systems/1",
@@ -905,26 +1009,86 @@ async fn verify_hpe_conditional_boot_writes(
         redfish.get_system().await?.boot.boot_order,
         ["Boot002B", "Boot0013", "Boot002C"]
     );
-    // A changing valid revision must not make legacy IPv4 conditional.
+    // Different malformed headers still mean no usable revision. They must
+    // neither trigger revision churn nor fall back to the valid body tag.
     client
         .patch(
             "Systems/1",
             serde_json::json!({
-                "Boot": {"BootOrder": initial}, "@odata.etag": "\"v4-before\"",
-                "@mock.beforePatch": {"@odata.etag": "\"v4-after\""}
+                "Boot": {"BootOrder": initial}, "@odata.etag": "\"body\"",
+                "@mock.etagHeader": "*",
+                "@mock.afterGet": {"@mock.etagHeader": "unquoted-one",
+                    "@mock.afterGet": {"@mock.etagHeader": "unquoted-two"}}
             }),
         )
         .await?;
     let before = hpe_patch_requests(redfish).await?.len();
-    redfish.set_boot_order_dpu_first(nic).await?;
-    assert_eq!(
-        &hpe_patch_requests(redfish).await?[before..],
-        &[Vec::<String>::new()]
+    let result = redfish.set_http_boot_first(nic, v6).await;
+    assert!(
+        matches!(
+            result,
+            Err(libredfish::RedfishError::BootOrderRevisionUnavailable)
+        ),
+        "{result:?}"
     );
-    assert_eq!(
-        redfish.get_system().await?.boot.boot_order,
-        ["Boot002B", "Boot0013", "Boot002C"]
-    );
+    assert_eq!(hpe_patch_requests(redfish).await?.len(), before);
+    assert_eq!(redfish.get_system().await?.boot.boot_order, initial);
+    for (case, second_order, promoted, expected_reads) in [
+        // IPv4 must not rescan just because the revision changed.
+        (
+            "revision only",
+            initial,
+            ["Boot002B", "Boot0013", "Boot002C"],
+            ["Systems/1", "Systems/1/BootOptions", "Systems/1"].as_slice(),
+        ),
+        // A reorder does rescan; revision churn must not abort that retry either.
+        (
+            "reorder then revision",
+            ["Boot002C", "Boot002B", "Boot0013"],
+            ["Boot002B", "Boot002C", "Boot0013"],
+            [
+                "Systems/1",
+                "Systems/1/BootOptions",
+                "Systems/1",
+                "Systems/1/BootOptions",
+                "Systems/1",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        client
+            .patch(
+                "Systems/1",
+                serde_json::json!({
+                    "Boot": {"BootOrder": initial}, "@odata.etag": "\"v4-before\"",
+                    "@mock.etagHeader": null,
+                    "@mock.afterGet": {
+                        "Boot": {"BootOrder": second_order}, "@odata.etag": "\"v4-read2\"",
+                        "@mock.afterGet": {"@odata.etag": "\"v4-read3\""}
+                    },
+                    "@mock.beforePatch": {"@odata.etag": "\"v4-after\""}
+                }),
+            )
+            .await?;
+        let before = hpe_patch_requests(redfish).await?.len();
+        let reads_before = hpe_discovery_requests(redfish).await?.len();
+        redfish.set_boot_order_dpu_first(nic).await?;
+        assert_eq!(
+            &hpe_discovery_requests(redfish).await?[reads_before..],
+            expected_reads,
+            "{case}"
+        );
+        assert_eq!(
+            &hpe_patch_requests(redfish).await?[before..],
+            &[Vec::<String>::new()],
+            "{case}"
+        );
+        assert_eq!(
+            redfish.get_system().await?.boot.boot_order,
+            promoted,
+            "{case}"
+        );
+    }
     // An already-correct order needs no PATCH, even without a revision.
     client
         .patch(
@@ -1159,8 +1323,97 @@ async fn verify_hpe_ordered_http_options(
     assert!(redfish.set_http_boot_first(nic, v6).await?.is_none());
     assert_eq!(redfish.get_system().await?.boot.boot_order, latest);
 
+    client
+        .patch(
+            "Systems/1/BootOptions/4",
+            serde_json::json!({"BootOptionReference": null}),
+        )
+        .await?;
+    // Model iLO disabling the first option and advancing the header revision,
+    // without changing BootOrder or its body tag. A cached no-op would miss it.
+    client
+        .patch(
+            http_resource,
+            serde_json::json!({
+                "BootOptionEnabled": true, "@mock.afterGet": {"BootOptionEnabled": false}
+            }),
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": ["Boot002C", "Boot002A", "Boot0013"]},
+                "@odata.etag": "\"eligibility-body\"", "@mock.etagHeader": "\"eligibility-before\"",
+                "@mock.afterGet": {"@mock.etagHeader": "\"eligibility-after\""}
+            }),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002A", "Boot002C", "Boot0013"]
+    );
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec!["\"eligibility-after\"".to_string()]]
+    );
+
+    // Continuous revision changes exhaust the same retry as order changes.
+    // No write is safe until a later poll observes a stable discovery pass.
+    // The first scan also has a decode error; revalidation must happen before
+    // returning it. The next scan can read this disabled, nonmatching member.
+    client
+        .patch(
+            "Systems/1/BootOptions/4",
+            serde_json::json!({
+                "BootOptionReference": 17,
+                "@mock.afterGet": {"BootOptionReference": "Boot0021", "BootOptionEnabled": false}
+            }),
+        )
+        .await?;
+    client
+        .patch(
+            "Systems/1",
+            serde_json::json!({
+                "Boot": {"BootOrder": ["Boot0021", "Boot002A"]},
+                "@odata.etag": "\"revision-1\"", "@mock.etagHeader": null,
+                "@mock.afterGet": {"@odata.etag": "\"revision-2\"",
+                    "@mock.afterGet": {"@odata.etag": "\"revision-3\""}}
+            }),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    let reads_before = hpe_discovery_requests(redfish).await?.len();
+    assert!(matches!(
+        redfish.set_http_boot_first(nic, v6).await,
+        Err(libredfish::RedfishError::BootOrderChanged)
+    ));
+    assert_eq!(
+        &hpe_discovery_requests(redfish).await?[reads_before..],
+        [
+            "Systems/1",
+            "Systems/1/BootOptions",
+            "Systems/1",
+            "Systems/1/BootOptions",
+            "Systems/1"
+        ]
+    );
+    assert_eq!(hpe_patch_requests(redfish).await?.len(), before);
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot0021", "Boot002A"]
+    );
+    redfish.set_http_boot_first(nic, v6).await?;
+    assert_eq!(
+        redfish.get_system().await?.boot.boot_order,
+        ["Boot002A", "Boot0021"]
+    );
+
     // On a reorder, eligibility must also be read again: iLO disabled the
     // previously observed winner, leaving the other HTTP entry as the winner.
+    // Keep the revision stable during the retry so this remains a success case.
     client
         .patch(
             "Systems/1/BootOptions/4",
@@ -1183,20 +1436,20 @@ async fn verify_hpe_ordered_http_options(
                 "@odata.etag": "\"discovery-first\"", "@mock.etagHeader": null,
                 "@mock.afterGet": {
                     "Boot": {"BootOrder": ["Boot0013", "Boot002C", "Boot002A"]},
-                    "@odata.etag": "\"discovery-second\"",
-                    "@mock.afterGet": {"@odata.etag": "\"discovery-final\""}
+                    "@odata.etag": "\"discovery-final\""
                 }
             }),
         )
         .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
     redfish.set_http_boot_first(nic, v6).await?;
     assert_eq!(
         redfish.get_system().await?.boot.boot_order,
         ["Boot002A", "Boot002C", "Boot0013"]
     );
     assert_eq!(
-        hpe_patch_requests(redfish).await?.last(),
-        Some(&vec!["\"discovery-final\"".to_string()])
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec!["\"discovery-final\"".to_string()]]
     );
     client
         .patch(

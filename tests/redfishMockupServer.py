@@ -180,6 +180,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
     afterGetUpdates = dict()
     beforePatchUpdates = dict()
     patchRequests = dict()
+    getRequests = []
 
     def apply_patch(self, fpath, payload, updates):
         # Stage a firmware update after the next direct GET or before the next
@@ -611,11 +612,13 @@ class RfMockupServer(BaseHTTPRequestHandler):
         scheme, netloc, path, params, query, fragment = urlparse(self.path)
         query_pieces = parse_qs(query, keep_blank_values=True)
 
-        # A separate test-only view observes actual PATCH attempts without
+        # Separate test-only views observe request order and PATCH attempts without
         # adding request history or private fixture controls to Redfish bodies.
-        if "mockPatchRequests" in query_pieces:
+        if "mockPatchRequests" in query_pieces or "mockGetRequests" in query_pieces:
             journal_path = self.construct_path(path, "index.json")
-            data = json.dumps(self.patchRequests.get(journal_path, [])).encode()
+            requests = (self.getRequests if "mockGetRequests" in query_pieces
+                        else self.patchRequests.get(journal_path, []))
+            data = json.dumps(requests).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", len(data))
@@ -623,6 +626,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
+        self.getRequests.append(clean_path(path, True))
         self.try_to_sleep("GET", self.path)
 
         # Handle custom responses written to custom.json

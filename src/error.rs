@@ -59,9 +59,10 @@ pub enum RedfishError {
     #[error("No such boot option {0}")]
     MissingBootOption(String),
 
-    /// Firmware changed the persistent order during both discovery attempts.
+    /// Firmware changed the persistent order (or the System revision for HPE
+    /// IPv6) during both discovery attempts.
     /// No write was sent; retry discovery on a later poll without resetting the host.
-    #[error("Firmware boot order changed during discovery; no boot order was written")]
+    #[error("Firmware boot order or System revision changed during discovery; no boot order was written")]
     BootOrderChanged,
 
     /// The System read did not supply a usable revision for an IPv6 write.
