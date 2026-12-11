@@ -176,10 +176,14 @@ fn is_supported_uefi_http_boot_option(display_name: &str) -> bool {
 }
 
 fn http_boot_option_matches_mac(display_name: &str, boot_interface_mac: &str) -> bool {
-    is_supported_uefi_http_boot_option(display_name)
+    // The MAC identifies the boot NIC, whatever the adapter brand. Some adapters
+    // show it only without colons, e.g. "(MAC:020000000001)".
+    let mac = boot_interface_mac.replace(':', "").to_ascii_uppercase();
+    display_name.contains("UEFI HTTP IPv4")
         && display_name
+            .replace(':', "")
             .to_ascii_uppercase()
-            .contains(&boot_interface_mac.to_ascii_uppercase())
+            .contains(&mac)
 }
 
 fn standard_boot_order_diff(
@@ -755,7 +759,7 @@ impl Redfish for Bmc {
                 .position(|entry| http_boot_option_matches_mac(entry, mac_address))
             else {
                 return Err(RedfishError::NotSupported(
-                format!("No match for Mellanox/Nvidia HTTP adapter with MAC address {} in network boot order", mac_address)
+                format!("No match for UEFI HTTP IPv4 boot option with MAC address {} in network boot order", mac_address)
             ));
             };
             fbo.uefi_network.swap(0, pos);
@@ -1307,7 +1311,7 @@ impl Bmc {
         let Some(target_reference) = target_reference else {
             // This happens if IPv4HTTPSupport#00F7 is disabled in the bios
             return Err(RedfishError::NotSupported(
-                "No match for Mellanox HTTP adapter boot".to_string(),
+                "No match for UEFI HTTP IPv4 boot option".to_string(),
             ));
         };
 
@@ -1587,6 +1591,29 @@ mod tests {
             let diff = fixed_boot_order_diff(&fixed_order, &uefi_network, "b8:e9:24:17:6d:72");
             assert!(diff.is_none(), "unexpected diff for {fixed_order:?}");
         }
+    }
+
+    #[test]
+    fn fixed_boot_verification_matches_http_option_by_compact_mac() {
+        let http = "(B1/D0/F0) UEFI HTTP IPv4 Ethernet Adapter(MAC:020000000001)";
+        let pxe = "(B1/D0/F0) UEFI PXE IPv4 Ethernet Adapter(MAC:020000000001)";
+        let fixed_order = [format!("{NETWORK}:{http}"), HARD_DISK.to_string()];
+
+        let diff = fixed_boot_order_diff(
+            &fixed_order,
+            &[http.to_string(), pxe.to_string()],
+            "02:00:00:00:00:01",
+        );
+        assert!(diff.is_none());
+
+        let diff = fixed_boot_order_diff(
+            &fixed_order,
+            &[pxe.to_string(), http.to_string()],
+            "02:00:00:00:00:01",
+        )
+        .expect("PXE option is first");
+        assert_eq!(diff.expected, http);
+        assert_eq!(diff.actual, pxe);
     }
 
     #[test]
