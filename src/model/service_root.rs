@@ -73,7 +73,8 @@ pub enum RedfishVendor {
     NvidiaGH200, // grace-hopper 200
     NvidiaGBx00, // all Grace-Blackwell combinations 200, .. since openbmc fw and redfish schema are the same
     VeraRubin,
-    NvidiaGBSwitch, // GB NVLink switch
+    IngrasysVeraRubin, // Vera Rubin tray with an AMI BIOS
+    NvidiaGBSwitch,    // GB NVLink switch
     P3809, // dummy for P3809, needs to be set to NvidiaGH200 or NvidiaGBSwitch based on chassis
     LiteOnPowerShelf,
     DeltaPowerShelf,
@@ -140,6 +141,10 @@ impl ServiceRoot {
                 _ => RedfishVendor::NvidiaDpu,
             },
             "wiwynn" => RedfishVendor::NvidiaGBx00,
+            "ingrasys" => match self.product.as_deref() {
+                Some("IGS-VR-NVL72") => RedfishVendor::IngrasysVeraRubin,
+                _ => RedfishVendor::Unknown,
+            },
             "supermicro" => match self.product.as_deref() {
                 Some("GB NVL") => RedfishVendor::NvidiaGBx00,
                 _ => RedfishVendor::Supermicro,
@@ -153,7 +158,10 @@ impl ServiceRoot {
 
     /// Vera Rubin compute-tray host BMC.
     pub fn is_vera_rubin(&self) -> bool {
-        self.vendor() == Some(RedfishVendor::VeraRubin)
+        matches!(
+            self.vendor(),
+            Some(RedfishVendor::VeraRubin | RedfishVendor::IngrasysVeraRubin)
+        )
     }
 
     /// Check if this system has an AMI-based BMC (indicated by "Ami" key in OEM field)
