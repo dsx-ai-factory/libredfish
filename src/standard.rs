@@ -1422,24 +1422,95 @@ impl Redfish for RedfishStandard {
     }
 }
 
+/// Most pages read through `Members@odata.nextLink` for one collection.
+const MAX_COLLECTION_PAGES: usize = 1000;
+
+/// Returns the API path of the page that `Members@odata.nextLink` of `body` points to, if any.
+///
+/// The link is resolved against `page`, the API path `body` was read from. Only its path
+/// and query are kept, so the next page is always read from the same BMC.
+pub(crate) fn next_page(
+    page: &str,
+    body: &HashMap<String, serde_json::Value>,
+) -> Result<Option<String>, RedfishError> {
+    const KEY: &str = "Members@odata.nextLink";
+    let link = match body.get(KEY) {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(link)) if link.is_empty() => return Ok(None),
+        Some(serde_json::Value::String(link)) => link,
+        Some(_) => {
+            return Err(RedfishError::InvalidKeyType {
+                key: KEY.to_string(),
+                expected_type: "string".to_string(),
+                url: page.to_string(),
+            });
+        }
+    };
+    let root = format!("/{REDFISH_ENDPOINT}/");
+    let invalid = |reason: String| RedfishError::GenericError {
+        error: format!("Invalid {KEY} {link} at {page}: {reason}"),
+    };
+    let base = reqwest::Url::parse(&format!("https://bmc{root}{page}"))
+        .map_err(|e| invalid(e.to_string()))?;
+    let resolved = base.join(link).map_err(|e| invalid(e.to_string()))?;
+    let path = resolved
+        .path()
+        .strip_prefix(root.as_str())
+        .ok_or_else(|| invalid(format!("not under {root}")))?;
+    Ok(Some(match resolved.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    }))
+}
+
+/// Returns the form of `page` used to tell whether a page was already read: the same
+/// path with and without a trailing slash is the same page.
+fn page_key(page: &str) -> String {
+    let (path, query) = page.split_once('?').unwrap_or((page, ""));
+    format!("{}?{query}", path.trim_end_matches('/'))
+}
+
 impl RedfishStandard {
     //
     // PUBLIC
     //
 
+    /// Reads the member IDs of the collection at `url`. A collection that the BMC
+    /// splits into pages is read to its last page through `Members@odata.nextLink`.
     pub async fn get_members(&self, url: &str) -> Result<Vec<String>, RedfishError> {
-        let (_, body): (_, HashMap<String, serde_json::Value>) = self.client.get(url).await?;
-        self.parse_members(url, body)
+        self.get_members_with_timout(url, None).await
     }
 
+    /// Same as `get_members`, with `timeout` applied to the read of each page.
     pub async fn get_members_with_timout(
         &self,
         url: &str,
         timeout: Option<Duration>,
     ) -> Result<Vec<String>, RedfishError> {
-        let (_, body): (_, HashMap<String, serde_json::Value>) =
-            self.client.get_with_timeout(url, timeout).await?;
-        self.parse_members(url, body)
+        let mut member_ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut page = url.to_string();
+        loop {
+            let (_, body): (_, HashMap<String, serde_json::Value>) =
+                self.client.get_with_timeout(&page, timeout).await?;
+            let next = next_page(&page, &body)?;
+            member_ids.extend(self.parse_members(&page, body)?);
+            seen.insert(page_key(&page));
+            page = match next {
+                Some(next) => next,
+                None => return Ok(member_ids),
+            };
+            if seen.contains(&page_key(&page)) {
+                return Err(RedfishError::GenericError {
+                    error: format!("Collection {url} repeats page {page}"),
+                });
+            }
+            if seen.len() >= MAX_COLLECTION_PAGES {
+                return Err(RedfishError::GenericError {
+                    error: format!("Collection {url} has more than {MAX_COLLECTION_PAGES} pages"),
+                });
+            }
+        }
     }
 
     fn parse_members(
