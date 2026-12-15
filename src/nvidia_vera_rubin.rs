@@ -53,6 +53,12 @@ use crate::{
 use crate::{MachineSetupDiff, MachineSetupStatus};
 
 const UEFI_PASSWORD_NAME: &str = "AdminPassword";
+/// Ingrasys trays' AMI BIOS takes the standard UEFI password name.
+const INGRASYS_UEFI_PASSWORD_NAME: &str = "AdministratorPassword";
+/// Ingrasys trays' AMI BIOS names the TPM setting this. BIOS
+/// Q31IG_06.07.01.08_03A0 lists it in its registry but does not report it, so
+/// it is only expected where the BIOS reports it.
+const INGRASYS_TPM_ATTR: &str = "TPMSecurityDeviceSupport";
 
 /// Number of CX NICs on a Vera Rubin Astra tray. Valid NIC indices are `0..VR_ASTRA_NIC_COUNT`.
 const VR_ASTRA_NIC_COUNT: u8 = 8;
@@ -98,6 +104,30 @@ fn dpu_http_boot_display_name_matches(display_name: &str, boot_option_name: &str
     // Vera Rubin firmware can expose duplicate HTTP entries such as
     // "UEFI HTTPv4 (MAC:…)" and "UEFI HTTPv4 (MAC:…) 2"; prefix match is ambiguous.
     display_name == boot_option_name
+}
+
+/// The DPU's HTTP boot option for `boot_interface_mac` among `options`: the
+/// one NVIDIA firmware names after the MAC, otherwise one whose UEFI device
+/// path is IPv4 HTTP through it, as AMI firmware on Ingrasys trays names the
+/// option after the adapter instead.
+fn dpu_http_boot_option<'a>(
+    options: impl IntoIterator<Item = &'a BootOption> + Clone,
+    boot_interface_mac: &str,
+) -> Option<&'a BootOption> {
+    let mac = boot_interface_mac.replace(':', "").to_uppercase();
+    let name = format!("{} (MAC:{mac})", BootOptionName::Http.to_string());
+    options
+        .clone()
+        .into_iter()
+        .find(|option| dpu_http_boot_display_name_matches(&option.display_name, &name))
+        .or_else(|| {
+            options.into_iter().find(|option| {
+                option
+                    .uefi_device_path
+                    .as_deref()
+                    .is_some_and(|path| crate::HttpBootFamily::Ipv4.matches_device_path(path, &mac))
+            })
+        })
 }
 
 fn promote_boot_order_entry_first(
@@ -841,8 +871,13 @@ impl Redfish for Bmc {
         new_uefi_password: &'a str,
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
+            let password_name = if self.s.vendor == Some(RedfishVendor::IngrasysVeraRubin) {
+                INGRASYS_UEFI_PASSWORD_NAME
+            } else {
+                UEFI_PASSWORD_NAME
+            };
             self.s
-                .change_bios_password(UEFI_PASSWORD_NAME, current_uefi_password, new_uefi_password)
+                .change_bios_password(password_name, current_uefi_password, new_uefi_password)
                 .await
         })
     }
@@ -865,32 +900,13 @@ impl Redfish for Bmc {
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
             let address = crate::resolve_boot_interface_mac(self, boot_interface).await?;
-            let mac_address = address.replace(':', "").to_uppercase();
-            let boot_option_name =
-                format!("{} (MAC:{})", BootOptionName::Http.to_string(), mac_address);
             let system = self.s.get_system().await?;
-            let boot_options_id =
-                system
-                    .boot
-                    .boot_options
-                    .clone()
-                    .ok_or_else(|| RedfishError::MissingKey {
-                        key: "boot.boot_options".to_string(),
-                        url: system.odata.odata_id.clone(),
-                    })?;
-            let boot_options: Vec<BootOption> = self
-                .get_collection(boot_options_id)
-                .await
-                .and_then(|collection| collection.try_get::<BootOption>())?
-                .members;
-            let target = boot_options
-                .iter()
-                .find(|option| {
-                    dpu_http_boot_display_name_matches(&option.display_name, &boot_option_name)
-                })
-                .ok_or_else(|| RedfishError::GenericError {
-                    error: format!("Could not find boot option matching {boot_option_name}"),
-                })?;
+            let boot_options = self.boot_options(&system).await?;
+            let target = dpu_http_boot_option(&boot_options, &address).ok_or_else(|| {
+                RedfishError::GenericError {
+                    error: format!("Could not find the UEFI HTTP IPv4 boot option for {address}"),
+                }
+            })?;
             let mut boot_order = system.boot.boot_order;
             promote_boot_order_entry_first(&mut boot_order, &target.boot_option_reference)?;
             self.change_boot_order(boot_order).await?;
@@ -1175,30 +1191,52 @@ impl Bmc {
         &self,
         boot_interface_mac: &str,
     ) -> Result<(Option<String>, Option<String>), RedfishError> {
-        let mac_address = boot_interface_mac.replace(':', "").to_uppercase();
-        let boot_option_name =
-            format!("{} (MAC:{})", BootOptionName::Http.to_string(), mac_address);
+        let system = self.s.get_system().await?;
+        let boot_options = self.boot_options(&system).await?;
+        // Resolved by reference: AMI firmware serves `Boot0003` at
+        // `BootOptions/0003`, so the reference is not a resource id.
+        let listed = system
+            .boot
+            .boot_order
+            .iter()
+            .map(|entry| {
+                let reference = boot_order_entry_reference(entry);
+                boot_options
+                    .iter()
+                    .find(|option| option.boot_option_reference == reference)
+                    .ok_or_else(|| RedfishError::GenericError {
+                        error: format!("BootOrder lists {entry}, which is not a boot option"),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let boot_order = self.s.get_system().await?.boot.boot_order;
-
-        let actual_first_boot_option = if let Some(first) = boot_order.first() {
-            let reference = boot_order_entry_reference(first.as_str());
-            Some(self.s.get_boot_option(reference).await?.display_name)
-        } else {
-            None
-        };
-
-        let mut expected_first_boot_option = None;
-        for entry in &boot_order {
-            let reference = boot_order_entry_reference(entry.as_str());
-            let option = self.s.get_boot_option(reference).await?;
-            if dpu_http_boot_display_name_matches(&option.display_name, &boot_option_name) {
-                expected_first_boot_option = Some(option.display_name);
-                break;
-            }
-        }
+        let actual_first_boot_option = listed.first().map(|option| option.display_name.clone());
+        let expected_first_boot_option =
+            dpu_http_boot_option(listed.iter().copied(), boot_interface_mac)
+                .map(|option| option.display_name.clone());
 
         Ok((expected_first_boot_option, actual_first_boot_option))
+    }
+
+    /// The system's boot options, from its `BootOptions` collection.
+    async fn boot_options(
+        &self,
+        system: &crate::model::ComputerSystem,
+    ) -> Result<Vec<BootOption>, RedfishError> {
+        let boot_options_id =
+            system
+                .boot
+                .boot_options
+                .clone()
+                .ok_or_else(|| RedfishError::MissingKey {
+                    key: "boot.boot_options".to_string(),
+                    url: system.odata.odata_id.clone(),
+                })?;
+        Ok(self
+            .get_collection(boot_options_id)
+            .await
+            .and_then(|collection| collection.try_get::<BootOption>())?
+            .members)
     }
 
     // name: The name of the device you want to make the first boot choice.
@@ -1219,22 +1257,7 @@ impl Bmc {
     ) -> Result<Vec<String>, RedfishError> {
         let name_str = with_name_str.unwrap_or(with_name.to_string());
         let system = self.s.get_system().await?;
-
-        let boot_options_id =
-            system
-                .boot
-                .boot_options
-                .clone()
-                .ok_or_else(|| RedfishError::MissingKey {
-                    key: "boot.boot_options".to_string(),
-                    url: system.odata.odata_id.clone(),
-                })?;
-
-        let all_boot_options: Vec<BootOption> = self
-            .get_collection(boot_options_id)
-            .await
-            .and_then(|c| c.try_get::<BootOption>())?
-            .members;
+        let all_boot_options = self.boot_options(&system).await?;
 
         // Search through all boot options to find the one we want
         let found_boot_option = all_boot_options.iter().find(|b| match match_field {
@@ -1271,16 +1294,28 @@ impl Bmc {
     }
 
     async fn machine_setup_attrs(&self) -> Result<Vec<(String, serde_json::Value)>, RedfishError> {
-        let mut attrs: Vec<(String, serde_json::Value)> = vec![
-            ("TPM".into(), "Enabled".into()),
-            ("EmbeddedUefiShell".into(), "Disabled".into()),
-            ("GpuExposeAsPcie".into(), true.into()),
-        ];
+        let bios = self.s.bios_attributes().await?;
+        let mut attrs: Vec<(String, serde_json::Value)> =
+            if self.s.vendor == Some(RedfishVendor::IngrasysVeraRubin) {
+                let mut attrs: Vec<(String, serde_json::Value)> = vec![
+                    ("EmbeddedUefiShell".into(), "Disabled".into()),
+                    ("GpuExposeAsPcie".into(), "Enabled".into()),
+                ];
+                if bios.get(INGRASYS_TPM_ATTR).is_some() {
+                    attrs.push((INGRASYS_TPM_ATTR.into(), "Enabled".into()));
+                }
+                attrs
+            } else {
+                vec![
+                    ("TPM".into(), "Enabled".into()),
+                    ("EmbeddedUefiShell".into(), "Disabled".into()),
+                    ("GpuExposeAsPcie".into(), true.into()),
+                ]
+            };
 
         // we need to remove dpus from the OpRomDisabledDevices list so that host can see the DPU (and the associated boot options)
         const OP_ROM_DISABLED_DEVICES_ATTR: &str = "OpRomDisabledDevices";
 
-        let bios = self.s.bios_attributes().await?;
         if let Some(current) = bios
             .get(OP_ROM_DISABLED_DEVICES_ATTR)
             .and_then(|v| v.as_str())

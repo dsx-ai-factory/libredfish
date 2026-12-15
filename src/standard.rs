@@ -1486,7 +1486,7 @@ impl RedfishStandard {
             RedfishVendor::NvidiaGBx00 => {
                 Ok(Box::new(crate::nvidia_gbx00::Bmc::new(self.clone())?))
             }
-            RedfishVendor::VeraRubin => {
+            RedfishVendor::VeraRubin | RedfishVendor::IngrasysVeraRubin => {
                 Ok(Box::new(crate::nvidia_vera_rubin::Bmc::new(self.clone())?))
             }
             RedfishVendor::NvidiaGBSwitch => {
