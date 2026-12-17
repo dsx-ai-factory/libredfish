@@ -1,0 +1,4 @@
+{
+  "status": 403,
+  "body": "{\"error\":{\"code\":\"iLO.0.10.ExtendedInfo\",\"message\":\"Not licensed to perform this request.\",\"@Message.ExtendedInfo\":[{\"MessageId\":\"iLO.2.15.LicenseKeyRequired\",\"Message\":\"A license key is required to use this operation or feature.\"}]}}"
+}

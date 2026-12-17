@@ -35,14 +35,15 @@ use crate::{
         oem::hpe::{self, BootDevices},
         sel::{LogEntry, LogEntryCollection},
         storage::{self},
-        ComputerSystem, Slot, SystemStatus,
+        ComputerSystem, InvalidValueError, Slot, SystemStatus,
     },
     network::REDFISH_ENDPOINT,
     standard::RedfishStandard,
     BiosProfileType, Boot, Deserialize,
     EnabledDisabled::{self, Disabled, Enabled},
-    HttpBootFamily, MachineSetupDiff, MachineSetupStatus, OData, ODataId, PCIeDevice, PowerState,
-    Redfish, RedfishError, Serialize, Status, StatusInternal, SystemPowerControl,
+    FirmwarePatchResponse, FirmwareReadError, FirmwareWriteError, HttpBootFamily, MachineSetupDiff,
+    MachineSetupStatus, OData, ODataId, PCIeDevice, PowerState, Redfish, RedfishError, Serialize,
+    Status, StatusInternal, SystemPowerControl,
 };
 
 // The following is specific for the HPE machine since the HPE redfish
@@ -85,22 +86,53 @@ pub struct Bmc {
 
 /// Keep the resource revision with the order it protects; another GET cannot
 /// supply a precondition for an older replacement array.
-struct BootOrderSnapshot {
-    order: Vec<String>,
-    etag: Option<HeaderValue>,
+#[derive(Clone, PartialEq, Eq)]
+pub struct BootOrderSnapshot {
+    /// Boot option references in firmware priority order. The checked read
+    /// accepts `[]` but rejects a missing array or any non-string entry.
+    pub order: Vec<String>,
+    /// One usable ETag from this same read. A malformed or duplicate header
+    /// is not a revision and does not fall back to the body annotation.
+    pub etag: Option<HeaderValue>,
+}
+
+impl std::fmt::Debug for BootOrderSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootOrderSnapshot")
+            .field("entries", &self.order.len())
+            .field("has_etag", &self.etag.is_some())
+            .finish()
+    }
+}
+
+// A complete replacement must not be derived from the general System model's
+// default empty order. Require the array and ignore unrelated inventory fields.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SystemBootOrder {
+    boot: PersistentOrder,
+    #[serde(default, rename = "@odata.etag")]
+    etag: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PersistentOrder {
+    boot_order: Vec<String>,
 }
 
 /// Only header absence permits the body fallback. Preserve opaque bytes; a
 /// valid HTTP entity tag need not be UTF-8 or ASCII.
-fn boot_order_etag(headers: Option<&HeaderMap>, body: Option<String>) -> Option<HeaderValue> {
+fn boot_order_etag(headers: Option<&HeaderMap>, body: Option<&str>) -> Option<HeaderValue> {
     let mut values = headers
         .into_iter()
         .flat_map(|headers| headers.get_all(ETAG));
     match (values.next(), values.next()) {
-        (None, _) => body.and_then(|value| HeaderValue::from_str(&value).ok()),
+        (None, _) => body.and_then(|value| HeaderValue::from_str(value).ok()),
         (Some(value), None) => Some(value.clone()),
         _ => None,
     }
+    .filter(|tag| is_single_entity_tag(tag.as_bytes()))
 }
 
 /// Accept one quoted entity tag, not a wildcard or a list of revisions.
@@ -141,15 +173,35 @@ fn is_post_refusal(body: &str) -> bool {
             })
 }
 
-// iLO permits a null label or reference. A path can identify an unlabeled
-// option, but an option without a reference cannot appear in BootOrder.
-#[derive(Debug, Deserialize)]
+/// Boot option properties as reported by iLO. Missing and null fields are
+/// absent. In particular, a resource ID is not a substitute for its reference.
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct HpeHttpBootOption {
-    boot_option_reference: Option<String>,
-    boot_option_enabled: Option<bool>,
-    display_name: Option<String>,
-    uefi_device_path: Option<String>,
+pub struct BootOptionFields {
+    /// The token used in the System's persistent boot order.
+    pub boot_option_reference: Option<String>,
+    /// Whether firmware explicitly enabled or disabled the option.
+    pub boot_option_enabled: Option<bool>,
+    /// The firmware-provided label, if present.
+    pub display_name: Option<String>,
+    /// The complete device path. Its URI may contain provisioning credentials.
+    pub uefi_device_path: Option<String>,
+}
+
+impl std::fmt::Debug for BootOptionFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootOptionFields")
+            .field("boot_option_enabled", &self.boot_option_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Leave the firmware's evidence accessible to the caller without rendering a
+/// boot URI through the checked read's error or the matching client traces.
+fn firmware_read<'a, T>(
+    request: impl std::future::Future<Output = Result<T, RedfishError>> + Send + 'a,
+) -> crate::RedfishFuture<'a, Result<T, FirmwareReadError>> {
+    Box::pin(async move { request.await.map_err(FirmwareReadError) })
 }
 
 // The IPv6-only policy removes IPv4 boot entries. Auto keeps both families
@@ -164,11 +216,20 @@ impl Bmc {
         Ok(Bmc { s })
     }
 
+    /// A BIOS, BootOption or Task resource can echo a provisioning URI.
+    /// Suppress its path and body in diagnostics without losing the caller's data.
+    fn for_http_boot(&self) -> Self {
+        let mut s = self.s.clone();
+        s.client.redact_http_boot_diagnostics();
+        Self { s }
+    }
+
     /// Read the order and its revision together. Prefer the HTTP ETag, with
     /// Redfish's body annotation as a fallback when the header is absent.
     async fn boot_order_snapshot(&self) -> Result<BootOrderSnapshot, RedfishError> {
         let url = format!("Systems/{}/", self.s.system_id());
         let (_, system, headers) = self
+            .for_http_boot()
             .s
             .client
             .req::<ComputerSystem, String>(Method::GET, &url, None, None, None, Vec::new())
@@ -177,18 +238,120 @@ impl Bmc {
         // Malformed values are unavailable revisions, not distinct versions.
         // Select the authoritative source before validating; a bad header must
         // not permit a fallback to an otherwise valid body annotation.
-        let etag = boot_order_etag(headers.as_ref(), system.odata.odata_etag)
-            .filter(|tag| is_single_entity_tag(tag.as_bytes()));
+        let etag = boot_order_etag(headers.as_ref(), system.odata.odata_etag.as_deref());
         Ok(BootOrderSnapshot {
             order: system.boot.boot_order,
             etag,
         })
+    }
+
+    /// Read and conditionally replace the same resource, including its URI spelling.
+    fn checked_boot_order_resource(&self) -> String {
+        format!("Systems/{}", self.s.system_id())
     }
 }
 impl Redfish for Bmc {
     fn std_redfish(&self) -> &RedfishStandard {
         &self.s
     }
+
+    fn get_boot_options<'a>(
+        &'a self,
+    ) -> crate::RedfishFuture<'a, Result<crate::BootOptions, RedfishError>> {
+        Box::pin(async move { self.for_http_boot().s.get_boot_options().await })
+    }
+
+    fn get_boot_option_fields<'a>(
+        &'a self,
+        option_id: &'a str,
+    ) -> crate::RedfishFuture<'a, Result<BootOptionFields, FirmwareReadError>> {
+        firmware_read(async move {
+            if option_id.is_empty()
+                || matches!(option_id, "." | "..")
+                || !option_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+            {
+                return Err(RedfishError::InvalidValue {
+                    url: "BootOptions".into(),
+                    field: "Id".into(),
+                    err: InvalidValueError("expected one unreserved boot option identifier".into()),
+                });
+            }
+            self.for_http_boot().s.read_boot_option(option_id).await
+        })
+    }
+
+    fn get_boot_order_snapshot<'a>(
+        &'a self,
+    ) -> crate::RedfishFuture<'a, Result<BootOrderSnapshot, FirmwareReadError>> {
+        firmware_read(async move {
+            let (system, headers) = self
+                .for_http_boot()
+                .s
+                .client
+                .get_resource_snapshot::<SystemBootOrder>(&self.checked_boot_order_resource())
+                .await?;
+            Ok(BootOrderSnapshot {
+                order: system.boot.boot_order,
+                etag: boot_order_etag(headers.as_ref(), system.etag.as_str()),
+            })
+        })
+    }
+
+    fn set_boot_order_checked<'a>(
+        &'a self,
+        order: Vec<String>,
+        etag: Option<HeaderValue>,
+    ) -> crate::RedfishFuture<'a, Result<FirmwarePatchResponse, FirmwareWriteError>> {
+        Box::pin(async move {
+            if etag
+                .as_ref()
+                .is_some_and(|tag| !is_single_entity_tag(tag.as_bytes()))
+            {
+                return Err(FirmwareWriteError::NotSent(RedfishError::InvalidValue {
+                    url: "System boot order".into(),
+                    field: "If-Match".into(),
+                    err: InvalidValueError("expected one entity tag".into()),
+                }));
+            }
+            self.s
+                .client
+                .patch_once_with_reply(
+                    &self.checked_boot_order_resource(),
+                    serde_json::json!({ "Boot": { "BootOrder": order } }),
+                    etag,
+                )
+                .await
+        })
+    }
+
+    fn bios<'a>(
+        &'a self,
+    ) -> crate::RedfishFuture<'a, Result<HashMap<String, Value>, RedfishError>> {
+        Box::pin(async move { self.for_http_boot().s.bios().await })
+    }
+
+    fn set_bios_checked<'a>(
+        &'a self,
+        values: HashMap<String, Value>,
+    ) -> crate::RedfishFuture<'a, Result<FirmwarePatchResponse, FirmwareWriteError>> {
+        Box::pin(async move {
+            let url = format!("Systems/{}/Bios/settings/", self.s.system_id());
+            self.s
+                .client
+                .patch_once_with_reply(&url, serde_json::json!({ "Attributes": values }), None)
+                .await
+        })
+    }
+
+    fn get_task<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> crate::RedfishFuture<'a, Result<crate::model::task::Task, RedfishError>> {
+        Box::pin(async move { self.for_http_boot().s.get_task(id).await })
+    }
+
     fn power<'a>(
         &'a self,
         action: SystemPowerControl,
@@ -324,12 +487,14 @@ impl Redfish for Bmc {
             let mut diffs = self.diff_bios_bmc_attr(HttpBootFamily::Ipv4).await?;
 
             if let Some(mac) = boot_interface_mac {
-                let order = self.get_system().await?.boot.boot_order;
-                let expected = self
+                // iLO also advertises full UEFI paths on the System itself.
+                let bmc = self.for_http_boot();
+                let order = bmc.get_system().await?.boot.boot_order;
+                let expected = bmc
                     .http_boot_position(mac, HttpBootFamily::Ipv4, &order)
                     .await?
                     .map(|position| order[position].clone());
-                let confirmed = self.get_system().await?.boot.boot_order;
+                let confirmed = bmc.get_system().await?.boot.boot_order;
                 let ready = expected.is_some()
                     && expected.as_ref() == order.first()
                     && expected.as_ref() == confirmed.first();
@@ -581,7 +746,7 @@ impl Redfish for Bmc {
     ) -> crate::RedfishFuture<'a, Result<HashMap<String, serde_json::Value>, RedfishError>> {
         Box::pin(async move {
             let url = format!("Systems/{}/Bios/settings/", self.s.system_id());
-            self.s.pending_with_url(&url).await
+            self.for_http_boot().s.pending_with_url(&url).await
         })
     }
 
@@ -864,18 +1029,19 @@ impl Redfish for Bmc {
         family: HttpBootFamily,
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
         Box::pin(async move {
-            let mac = crate::resolve_boot_interface_mac(self, boot_interface).await?;
-            let order = self.get_system().await?.boot.boot_order;
+            let bmc = self.for_http_boot();
+            let mac = crate::resolve_boot_interface_mac(&bmc, boot_interface).await?;
+            let order = bmc.get_system().await?.boot.boot_order;
             let Some(first) = order.first() else {
                 return Ok(false);
             };
             // Report ready only if that same eligible entry is still first.
             // Unrelated changes further down the order don't affect readiness.
-            Ok(self
+            Ok(bmc
                 .http_boot_position(&mac, family, std::slice::from_ref(first))
                 .await?
                 .is_some()
-                && self.get_system().await?.boot.boot_order.first() == Some(first))
+                && bmc.get_system().await?.boot.boot_order.first() == Some(first))
         })
     }
 
@@ -892,7 +1058,7 @@ impl Redfish for Bmc {
         family: HttpBootFamily,
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
         Box::pin(async move {
-            let diffs = self.diff_bios_bmc_attr(family).await?;
+            let diffs = self.for_http_boot().diff_bios_bmc_attr(family).await?;
             Ok(diffs.is_empty())
         })
     }
@@ -1389,7 +1555,8 @@ impl Bmc {
         let mut unresolved: Vec<_> = order.iter().enumerate().collect();
         let mut best = None;
         let mut member_error = None;
-        for member in self.get_boot_options().await?.members {
+        let bmc = self.for_http_boot();
+        for member in bmc.s.get_boot_options().await?.members {
             // A trailing slash on a member URI does not identify the collection.
             let Some(id) = member.odata_id.rsplit('/').find(|part| !part.is_empty()) else {
                 member_error.get_or_insert_with(|| RedfishError::GenericError {
@@ -1397,7 +1564,7 @@ impl Bmc {
                 });
                 continue;
             };
-            let opt: HpeHttpBootOption = match self.s.read_boot_option(id).await {
+            let opt: BootOptionFields = match bmc.s.read_boot_option(id).await {
                 Ok(option) => option,
                 // Another member may account for every slot ahead of the winner.
                 // Preserve a missing, empty or malformed member until we know
@@ -1616,6 +1783,13 @@ mod revision_tests {
     use super::{boot_order_etag, is_single_entity_tag};
     use reqwest::header::{HeaderMap, HeaderValue, ETAG};
 
+    /// A null slot cannot be silently dropped from a whole-array replacement.
+    #[test]
+    fn checked_order_rejects_a_missing_reference() {
+        let partial = r#"{"Boot":{"BootOrder":["disk",null,"network"]}}"#;
+        assert!(serde_json::from_str::<super::SystemBootOrder>(partial).is_err());
+    }
+
     /// One exact revision is required; wildcard and list semantics would allow
     /// another writer's revision. Exercise the grammar without HTTP fixtures.
     #[test]
@@ -1669,7 +1843,7 @@ mod revision_tests {
                 );
             }
             assert_eq!(
-                boot_order_etag(Some(&headers), Some("\"body\"".to_string()))
+                boot_order_etag(Some(&headers), Some("\"body\""))
                     .as_ref()
                     .map(HeaderValue::as_bytes),
                 expected

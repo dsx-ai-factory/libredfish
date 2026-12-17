@@ -65,7 +65,9 @@ mod supermicro;
 mod sushy;
 pub use network::{Endpoint, RedfishClientPool, RedfishClientPoolBuilder, REDFISH_ENDPOINT};
 pub mod standard;
-pub use error::RedfishError;
+pub use error::{FirmwareReadError, FirmwareWriteError, RedfishError};
+pub use hpe::{BootOptionFields, BootOrderSnapshot};
+pub use network::{FirmwarePatchBodyError, FirmwarePatchResponse};
 
 /// Reexported of reqwest for types needed in
 /// RedfishClientPoolBuilder.
@@ -494,6 +496,55 @@ pub trait Redfish: Send + Sync + 'static {
         <standard::RedfishStandard as Redfish>::get_boot_option(self.std_redfish(), option_id)
     }
 
+    /// Read the reported fields of one iLO boot option. An omitted or null
+    /// field is `None`. Supply a single resource ID made of ASCII letters,
+    /// digits, `-`, `.`, `_`, or `~`, not `.` or `..`, a URI or an escaped path.
+    fn get_boot_option_fields<'a>(
+        &'a self,
+        _option_id: &'a str,
+    ) -> RedfishFuture<'a, Result<BootOptionFields, FirmwareReadError>> {
+        Box::pin(async {
+            Err(FirmwareReadError(RedfishError::NotSupported(
+                "boot option fields".into(),
+            )))
+        })
+    }
+
+    /// Read the persistent boot order and optional ETag from the System that
+    /// `set_boot_order_checked` replaces. A redirect, missing order or
+    /// non-string entry is an error; an explicitly empty order is valid.
+    /// Only HPE implements these two resource reads and the checked writes.
+    fn get_boot_order_snapshot<'a>(
+        &'a self,
+    ) -> RedfishFuture<'a, Result<BootOrderSnapshot, FirmwareReadError>> {
+        Box::pin(async {
+            Err(FirmwareReadError(RedfishError::NotSupported(
+                "boot order snapshot".into(),
+            )))
+        })
+    }
+
+    /// Replace the persistent boot order with exactly the supplied references.
+    /// A supplied ETag must be one quoted entity tag (weak tags are accepted);
+    /// it replaces any endpoint-wide `If-Match`. With `None`, endpoint headers
+    /// remain in effect. The caller chooses whether a revision is required.
+    ///
+    /// Returns the original PATCH response if the HTTP client can read its
+    /// headers, including non-success statuses. A response does not establish
+    /// that the order was applied. Does not select an option, follow a redirect,
+    /// or replay a dispatched write.
+    fn set_boot_order_checked<'a>(
+        &'a self,
+        _order: Vec<String>,
+        _etag: Option<reqwest::header::HeaderValue>,
+    ) -> RedfishFuture<'a, Result<FirmwarePatchResponse, FirmwareWriteError>> {
+        Box::pin(async {
+            Err(FirmwareWriteError::NotSent(RedfishError::NotSupported(
+                "checked boot order write".into(),
+            )))
+        })
+    }
+
     /// Boot a single time of the given target. Does not change boot order after that.
     fn boot_once<'a>(&'a self, target: Boot) -> RedfishFuture<'a, Result<(), RedfishError>> {
         <standard::RedfishStandard as Redfish>::boot_once(self.std_redfish(), target)
@@ -605,6 +656,23 @@ pub trait Redfish: Send + Sync + 'static {
         values: HashMap<String, serde_json::Value>,
     ) -> RedfishFuture<'a, Result<(), RedfishError>> {
         <standard::RedfishStandard as Redfish>::set_bios(self.std_redfish(), values)
+    }
+
+    /// PATCH the caller's vendor-specific BIOS attributes to the settings resource.
+    /// Returns the original firmware response if the HTTP client can read its
+    /// headers, including non-success statuses.
+    /// No other settings are added and no redirect, replay, task poll or reset is
+    /// performed. A received response alone does not establish that the requested
+    /// values were staged or applied.
+    fn set_bios_checked<'a>(
+        &'a self,
+        _values: HashMap<String, serde_json::Value>,
+    ) -> RedfishFuture<'a, Result<FirmwarePatchResponse, FirmwareWriteError>> {
+        Box::pin(async {
+            Err(FirmwareWriteError::NotSent(RedfishError::NotSupported(
+                "checked BIOS settings write".into(),
+            )))
+        })
     }
 
     /// Reset BIOS to factory settings
@@ -1773,6 +1841,37 @@ mod tests {
     fn redfish_implementation_only_requires_standard_redfish() {
         fn assert_redfish<T: Redfish>() {}
         assert_redfish::<DefaultDelegatingRedfish>();
+    }
+
+    #[tokio::test]
+    async fn unsupported_checked_operations_do_not_access_the_transport() {
+        struct Unsupported;
+        impl Redfish for Unsupported {
+            fn std_redfish(&self) -> &standard::RedfishStandard {
+                panic!("an unsupported operation must not contact firmware")
+            }
+        }
+        assert!(matches!(
+            Unsupported.get_boot_option_fields("1").await,
+            Err(FirmwareReadError(RedfishError::NotSupported(_)))
+        ));
+        assert!(matches!(
+            Unsupported.get_boot_order_snapshot().await,
+            Err(FirmwareReadError(RedfishError::NotSupported(_)))
+        ));
+        for result in [
+            Unsupported
+                .set_boot_order_checked(vec!["Boot0001".into()], None)
+                .await,
+            Unsupported
+                .set_bios_checked(HashMap::from([("Dhcpv4".into(), true.into())]))
+                .await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(FirmwareWriteError::NotSent(RedfishError::NotSupported(_)))
+            ));
+        }
     }
 
     #[tokio::test]
