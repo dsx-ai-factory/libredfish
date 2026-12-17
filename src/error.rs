@@ -21,6 +21,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 use reqwest::StatusCode;
+use std::fmt;
 
 use crate::model::InvalidValueError;
 
@@ -133,6 +134,63 @@ pub enum RedfishError {
 
     #[error("Error: {error}")]
     GenericError { error: String },
+}
+
+/// A failed firmware read. Formatting this error does not print the request
+/// URL, firmware content, or a parser message quoting a value. Inspect the
+/// inner error explicitly for details; its fields and formatting may contain
+/// credentials. It is deliberately not part of the formatted error chain.
+pub struct FirmwareReadError(pub RedfishError);
+
+impl fmt::Display for FirmwareReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            RedfishError::HTTPErrorCode { status_code, .. } => {
+                write!(f, "firmware read failed: HTTP {status_code}")
+            }
+            RedfishError::JsonDeserializeError { .. } => {
+                f.write_str("could not decode the firmware response")
+            }
+            _ => f.write_str("firmware read failed"),
+        }
+    }
+}
+
+impl fmt::Debug for FirmwareReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for FirmwareReadError {}
+
+/// Whether a failed operation could already have changed firmware.
+#[derive(thiserror::Error, Debug)]
+pub enum FirmwareWriteError {
+    /// The request was rejected before the PATCH could reach firmware.
+    #[error("no firmware write was sent: {0}")]
+    NotSent(#[source] RedfishError),
+    /// Dispatch may have reached firmware, but no HTTP response is available.
+    /// A failure here does not establish that the original write can be replayed.
+    #[error("firmware write attempted: {0}")]
+    Attempted(#[source] RedfishError),
+}
+
+impl FirmwareWriteError {
+    /// Request preparation can fail with an error containing a custom header value.
+    pub(crate) fn not_sent(error: RedfishError) -> Self {
+        Self::NotSent(match error {
+            RedfishError::ReqwestError(source) => RedfishError::ReqwestError(source.without_url()),
+            RedfishError::InvalidValue { .. } => RedfishError::InvalidValue {
+                url: "firmware PATCH".into(),
+                field: "request header".into(),
+                err: InvalidValueError("invalid header value".into()),
+            },
+            _ => RedfishError::GenericError {
+                error: "could not prepare the firmware PATCH".into(),
+            },
+        })
+    }
 }
 
 impl RedfishError {

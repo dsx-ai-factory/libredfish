@@ -203,6 +203,7 @@ class RfMockupServer(BaseHTTPRequestHandler):
         data.pop("@Redfish.Copyright", None)
         data.pop("@mock.etagHeader", None)
         data.pop("@mock.patchResponse", None)
+        data.pop("@mock.getResponse", None)
         if "EventService/Subscriptions" in path and data.get("HttpHeaders") is not None:
             data["HttpHeaders"] = []
         return data
@@ -281,7 +282,9 @@ class RfMockupServer(BaseHTTPRequestHandler):
         :param fpath:
         """
         with open(fpath) as response_data:
-            d = json.load(response_data)
+            self.send_canned_response(json.load(response_data))
+
+    def send_canned_response(self, d):
         if isinstance(d.get("status"), int):
             self.send_response(d.get("status"))
         else:
@@ -290,10 +293,10 @@ class RfMockupServer(BaseHTTPRequestHandler):
             for k, v in d["headers"].items():
                 if k.lower() not in dont_send:
                     self.send_header(k, v)
-        body = d.get("body")
+        body = d["body"].encode("utf-8")
         self.send_header("Content-Length", len(body))
         self.end_headers()
-        self.wfile.write(bytes(body, "utf8"))
+        self.wfile.write(body)
 
     def add_new_member(self, payload, data_received):
         members = payload.get("Members")
@@ -629,8 +632,10 @@ class RfMockupServer(BaseHTTPRequestHandler):
         self.getRequests.append(clean_path(path, True))
         self.try_to_sleep("GET", self.path)
 
-        # Handle custom responses written to custom.json
-        if os.path.isfile(fpath_custom):
+        # A staged response is consumed by one direct GET, not an expansion.
+        if success and "@mock.getResponse" in payload:
+            self.send_canned_response(payload.pop("@mock.getResponse"))
+        elif os.path.isfile(fpath_custom):
             self.send_response_file(fpath_custom)
 
         # handle resource paths that don't exist for shortForm
@@ -793,10 +798,20 @@ class RfMockupServer(BaseHTTPRequestHandler):
                 # succeeds; tests can distinguish error-code precedence.
                 response = payload.pop("@mock.patchResponse", None)
                 if response is not None:
-                    data = json.dumps(response["body"]).encode()
+                    if response.get("disconnectAfterApply"):
+                        self.apply_patch(fpath, payload, data_received)
+                        self.close_connection = True
+                        return
+                    body = response["rawBody"] if "rawBody" in response else json.dumps(response["body"])
+                    data = body.encode()
                     self.send_response(response["status"])
+                    for location in response.get("locations", []):
+                        self.send_header("Location", location)
                     self.send_header("Content-Length", len(data))
                     self.end_headers()
+                    if response.get("truncateBody"):
+                        self.close_connection = True
+                        data = data[:-1]
                     self.wfile.write(data)
                     return
 

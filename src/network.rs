@@ -24,7 +24,7 @@ use std::{borrow::Cow, collections::HashMap, path::Path, sync::OnceLock, time::D
 
 use regex::Regex;
 use reqwest::{
-    header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, IF_MATCH},
+    header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, IF_MATCH, LOCATION},
     multipart::{Form, Part},
     Certificate, Client as HttpClient, ClientBuilder as HttpClientBuilder, Identity, Method, Proxy,
     StatusCode,
@@ -34,12 +34,21 @@ use tracing::{debug, Instrument};
 
 use crate::model::service_root::RedfishVendor;
 use crate::model::ComputerSystem;
-use crate::{model::InvalidValueError, standard::RedfishStandard, Redfish, RedfishError};
+use crate::{
+    model::InvalidValueError, standard::RedfishStandard, FirmwareWriteError, Redfish, RedfishError,
+};
 
 pub const REDFISH_ENDPOINT: &str = "redfish/v1";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_UPLOAD_BANDWIDTH: u64 = 10_000;
+
+/// An enabled root span keeps a pooled connection driver from retaining the
+/// caller's span when hyper-util spawns it. If this span is disabled, the
+/// caller's span remains current.
+fn isolated_http_span() -> tracing::Span {
+    tracing::info_span!(parent: None, "http_isolated", logfmt.suppress = true)
+}
 
 pub struct RedfishClientPoolBuilder {
     connect_timeout: Duration,
@@ -131,7 +140,23 @@ impl RedfishClientPoolBuilder {
 
     /// Builds a Redfish Client Network Configuration
     pub fn build(&self) -> Result<RedfishClientPool, RedfishError> {
-        let mut builder = HttpClientBuilder::new();
+        // Redirect and retry policies belong to the reqwest client, not a
+        // request. A resource snapshot and its checked write need the first reply.
+        let http_client = self.build_client(HttpClientBuilder::new())?;
+        let original_response_client = self.build_client(
+            HttpClientBuilder::new()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never()),
+        )?;
+        Ok(RedfishClientPool {
+            http_client,
+            original_response_client,
+            retry_mutations: true,
+        })
+    }
+
+    /// Both transports connect with the caller's same timeout, proxy and TLS identity.
+    fn build_client(&self, mut builder: HttpClientBuilder) -> Result<HttpClient, RedfishError> {
         if let Some(proxy) = self.proxy.as_ref() {
             let p = Proxy::https(proxy)?;
             builder = builder.proxy(p);
@@ -154,20 +179,14 @@ impl RedfishClientPoolBuilder {
             }
         }
 
-        let http_client = builder
+        builder
             .danger_accept_invalid_certs(self.accept_invalid_certs)
             .connect_timeout(self.connect_timeout)
             .timeout(self.timeout)
             .build()
             .map_err(|e| RedfishError::GenericError {
                 error: format!("Failed to build RedfishClientPool HTTP client: {}", e),
-            })?;
-        let pool = RedfishClientPool {
-            http_client,
-            retry_mutations: true,
-        };
-
-        Ok(pool)
+            })
     }
 }
 
@@ -213,6 +232,7 @@ impl Default for Endpoint {
 #[derive(Debug, Clone)]
 pub struct RedfishClientPool {
     http_client: HttpClient,
+    original_response_client: HttpClient,
     retry_mutations: bool,
 }
 
@@ -220,7 +240,7 @@ impl RedfishClientPool {
     /// Returns a view that disables libredfish's network-error retry for non-GET requests.
     ///
     /// Use when a failed mutation may already have reached the BMC. The view
-    /// shares the existing HTTP client and connection pool; the original pool
+    /// shares both HTTP clients and their pools; the original pool
     /// and clients already created from it retain their policy. GET retries and
     /// timeout/file error handling are unchanged. Vendor operations can still
     /// intentionally issue several requests, and reqwest's own retry behavior
@@ -229,8 +249,8 @@ impl RedfishClientPool {
     #[must_use = "create clients from the returned pool to disable mutation retries"]
     pub fn without_mutation_retries(&self) -> Self {
         Self {
-            http_client: self.http_client.clone(),
             retry_mutations: false,
+            ..self.clone()
         }
     }
 
@@ -305,8 +325,7 @@ impl RedfishClientPool {
         vendor: Option<RedfishVendor>,
         custom_headers: Vec<(HeaderName, String)>,
     ) -> Result<Box<dyn crate::Redfish>, RedfishError> {
-        let mut client = RedfishHttpClient::new(self.http_client.clone(), endpoint, custom_headers);
-        client.retry_mutations = self.retry_mutations;
+        let client = RedfishHttpClient::new(self, endpoint, custom_headers);
         let mut s = RedfishStandard::new(client);
         let service_root = s.get_service_root().await?;
 
@@ -456,8 +475,7 @@ impl RedfishClientPool {
         endpoint: Endpoint,
         custom_headers: Vec<(HeaderName, String)>,
     ) -> Result<Box<RedfishStandard>, RedfishError> {
-        let mut client = RedfishHttpClient::new(self.http_client.clone(), endpoint, custom_headers);
-        client.retry_mutations = self.retry_mutations;
+        let client = RedfishHttpClient::new(self, endpoint, custom_headers);
         let s = RedfishStandard::new(client);
         Ok(Box::new(s))
     }
@@ -494,31 +512,76 @@ fn apply_custom_headers(
 pub struct RedfishHttpClient {
     endpoint: Endpoint,
     http_client: HttpClient,
+    original_response_client: HttpClient,
     custom_headers: Vec<(HeaderName, String)>,
     retry_mutations: bool,
     // Set only on the private clone used for a snapshot-conditional PATCH.
     // Keep opaque header bytes and its 412 handling out of legacy calls.
     snapshot_etag: Option<HeaderValue>,
+    // Firmware-supplied resource paths and bodies can contain a boot URI.
+    redact_http_boot: bool,
+}
+
+/// What the original Redfish peer returned for one dispatched PATCH. Inspect
+/// the status and body together: iLO can report a refusal inside HTTP 200.
+#[derive(Clone)]
+pub struct FirmwarePatchResponse {
+    /// Path of the submitted request, beginning with `/redfish/v1/`.
+    pub target: String,
+    /// Original status, including errors, redirects and asynchronous acceptance.
+    pub status: StatusCode,
+    /// All Location fields, in wire order. These are untrusted: a Location
+    /// may name a task monitor, another operation, or a different origin.
+    pub locations: Vec<HeaderValue>,
+    /// `Ok(None)` is an empty body, not a decode failure. Firmware may echo
+    /// sensitive settings or provisioning URIs; do not log the raw reply.
+    pub body: Result<Option<serde_json::Value>, FirmwarePatchBodyError>,
+}
+
+impl std::fmt::Debug for FirmwarePatchResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FirmwarePatchResponse")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a received PATCH response has no usable JSON body. The status and
+/// Location fields remain available in both cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FirmwarePatchBodyError {
+    /// The peer did not deliver a complete readable body.
+    #[error("could not read the firmware response body")]
+    Unreadable,
+    /// The complete nonempty body could not be decoded as a JSON value.
+    #[error("could not decode the firmware response body as JSON")]
+    InvalidJson,
 }
 
 impl RedfishHttpClient {
-    pub fn new(
-        http_client: HttpClient,
+    fn new(
+        pool: &RedfishClientPool,
         endpoint: Endpoint,
         custom_headers: Vec<(HeaderName, String)>,
     ) -> Self {
         Self {
             endpoint,
-            http_client,
+            http_client: pool.http_client.clone(),
+            original_response_client: pool.original_response_client.clone(),
             custom_headers,
-            retry_mutations: true,
+            retry_mutations: pool.retry_mutations,
             snapshot_etag: None,
+            redact_http_boot: false,
         }
     }
 
     /// Returns the hostname or IP address of the BMC this client connects to.
     pub fn host(&self) -> &str {
         &self.endpoint.host
+    }
+
+    pub(crate) fn redact_http_boot_diagnostics(&mut self) {
+        self.redact_http_boot = true;
     }
 
     /// Returns `true` if this client has no credentials (i.e. anonymous/unauthenticated).
@@ -547,10 +610,135 @@ impl RedfishHttpClient {
     where
         T: Serialize + ::std::fmt::Debug,
     {
-        let mut client = self.clone();
-        client.custom_headers.retain(|(name, _)| name != IF_MATCH);
-        client.snapshot_etag = Some(etag);
+        let client = self.for_snapshot(Some(etag));
         client.patch(api, body).await.map(|(status, _)| status)
+    }
+
+    fn for_snapshot(&self, etag: Option<HeaderValue>) -> Self {
+        let mut client = self.clone();
+        if etag.is_some() {
+            client.custom_headers.retain(|(name, _)| name != IF_MATCH);
+            client.snapshot_etag = etag;
+        }
+        client
+    }
+
+    /// Return the resource and headers from the requested URI. A redirect's
+    /// destination cannot supply a revision for a PATCH to the original URI.
+    pub(crate) async fn get_resource_snapshot<T>(
+        &self,
+        api: &str,
+    ) -> Result<(T, Option<HeaderMap>), RedfishError>
+    where
+        T: DeserializeOwned + ::std::fmt::Debug,
+    {
+        let mut client = self.clone();
+        client.http_client = self.original_response_client.clone();
+        let (_, body, headers) = client
+            .req::<T, ()>(Method::GET, api, None, None, None, Vec::new())
+            .await?;
+        Ok((body.ok_or(RedfishError::NoContent)?, headers))
+    }
+
+    fn resource_url(&self, api: &str) -> String {
+        match self.endpoint.port {
+            Some(port) => format!(
+                "https://{}:{port}/{REDFISH_ENDPOINT}/{api}",
+                self.endpoint.host
+            ),
+            None => format!("https://{}/{REDFISH_ENDPOINT}/{api}", self.endpoint.host),
+        }
+    }
+
+    /// The checked and ordinary clients must use the same endpoint credentials,
+    /// caller headers, and, for a conditional replacement, snapshot revision.
+    fn prepare_request(
+        &self,
+        client: &HttpClient,
+        method: &Method,
+        url: &str,
+        content_type: &'static str,
+        custom_headers: &[(HeaderName, String)],
+    ) -> Result<reqwest::RequestBuilder, RedfishError> {
+        let request = match *method {
+            Method::GET | Method::POST | Method::PATCH | Method::DELETE => {
+                client.request(method.clone(), url)
+            }
+            _ => unreachable!("Only GET, POST, PATCH and DELETE http methods are used."),
+        }
+        .header(ACCEPT, HeaderValue::from_static("application/json"))
+        .header(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        let mut request = apply_custom_headers(request, custom_headers, url)?;
+        if let Some(etag) = &self.snapshot_etag {
+            request = request.header(IF_MATCH, etag);
+        }
+        if let Some(user) = &self.endpoint.user {
+            request = request.basic_auth(user, self.endpoint.password.as_ref());
+        }
+        Ok(request)
+    }
+
+    /// Return the original HTTP peer's PATCH response without following a
+    /// redirect. A lost reply cannot establish whether firmware applied it.
+    pub(crate) async fn patch_once_with_reply<B: Serialize>(
+        &self,
+        api: &str,
+        body: B,
+        etag: Option<HeaderValue>,
+    ) -> Result<FirmwarePatchResponse, FirmwareWriteError> {
+        let client = self.for_snapshot(etag);
+        let url = client.resource_url(api);
+        let request = client
+            .prepare_request(
+                &client.original_response_client,
+                &Method::PATCH,
+                &url,
+                "application/json",
+                &client.custom_headers,
+            )
+            .map_err(FirmwareWriteError::not_sent)?
+            .json(&body)
+            .build()
+            .map_err(|error| FirmwareWriteError::not_sent(RedfishError::ReqwestError(error)))?;
+        let target = request.url().path().to_owned();
+        async {
+            let reply = client
+                .original_response_client
+                .execute(request)
+                .await
+                .map_err(|source| {
+                    // Only a connection failure here establishes non-dispatch.
+                    // For other transport errors we cannot promise a safe retry.
+                    let not_sent = source.is_connect();
+                    let error = RedfishError::NetworkError {
+                        url: "firmware PATCH".into(),
+                        source: source.without_url(),
+                    };
+                    if not_sent {
+                        FirmwareWriteError::NotSent(error)
+                    } else {
+                        FirmwareWriteError::Attempted(error)
+                    }
+                })?;
+            let status = reply.status();
+            let locations = reply.headers().get_all(LOCATION).iter().cloned().collect();
+            debug!("RX {status}");
+            let body = match reply.bytes().await {
+                Ok(bytes) if bytes.is_empty() => Ok(None),
+                Ok(bytes) => serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|_| FirmwarePatchBodyError::InvalidJson),
+                Err(_) => Err(FirmwarePatchBodyError::Unreadable),
+            };
+            Ok(FirmwarePatchResponse {
+                target,
+                status,
+                locations,
+                body,
+            })
+        }
+        .instrument(isolated_http_span())
+        .await
     }
 
     pub async fn get<T>(&self, api: &str) -> Result<(StatusCode, T), RedfishError>
@@ -694,7 +882,7 @@ impl RedfishHttpClient {
         Ok(status_code)
     }
 
-    // All the HTTP requests happen from here.
+    // Ordinary requests use the pool's configured mutation retry policy.
     pub async fn req<T, B>(
         &self,
         method: Method,
@@ -711,15 +899,6 @@ impl RedfishHttpClient {
         custom_headers.extend_from_slice(&self.custom_headers);
 
         let is_file = file.is_some();
-
-        // This span must be enabled by the usual INFO filter: a disabled span
-        // does not replace the current one, allowing hyper-util's TokioExecutor
-        // to capture the caller when it spawns a pooled connection driver.
-        let isolated_span = tracing::info_span!(
-            parent: None,
-            "http_isolated",
-            logfmt.suppress = true,
-        );
 
         async {
             match self
@@ -746,12 +925,11 @@ impl RedfishHttpClient {
                 Err(err) => Err(err),
             }
         }
-        .instrument(isolated_span)
+        .instrument(isolated_http_span())
         .await
     }
 
-    // All the HTTP requests happen from here.
-    #[tracing::instrument(name = "libredfish::request", skip_all, fields(uri=api), level = tracing::Level::DEBUG)]
+    #[tracing::instrument(name = "libredfish::request", skip_all, fields(uri = (!self.redact_http_boot).then_some(api)), level = tracing::Level::DEBUG)]
     async fn _req<T, B>(
         &self,
         method: &Method,
@@ -765,16 +943,7 @@ impl RedfishHttpClient {
         T: DeserializeOwned + ::std::fmt::Debug,
         B: Serialize + ::std::fmt::Debug,
     {
-        let url = match self.endpoint.port {
-            Some(p) => format!(
-                "https://{}:{}/{}/{}",
-                self.endpoint.host, p, REDFISH_ENDPOINT, api
-            ),
-            None => format!(
-                "https://{}/{}/{}",
-                self.endpoint.host, REDFISH_ENDPOINT, api
-            ),
-        };
+        let url = self.resource_url(api);
         let body_enc = match body {
             Some(b) => {
                 let url: String = url.clone();
@@ -789,38 +958,26 @@ impl RedfishHttpClient {
             }
             None => None,
         };
-        debug!(
-            "TX {} {} {}",
-            method,
-            url,
-            RedactPasswords(body_enc.as_deref().unwrap_or_default())
-        );
-        let mut req_b = match *method {
-            Method::GET => self.http_client.get(&url),
-            Method::POST => self.http_client.post(&url),
-            Method::PATCH => self.http_client.patch(&url),
-            Method::DELETE => self.http_client.delete(&url),
-            _ => unreachable!("Only GET, POST, PATCH and DELETE http methods are used."),
-        };
-        req_b = req_b.header(ACCEPT, HeaderValue::from_static("application/json"));
-
-        if file.is_some() {
-            req_b = req_b.header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
+        if !self.redact_http_boot {
+            debug!(
+                "TX {} {} {}",
+                method,
+                url,
+                RedactPasswords(body_enc.as_deref().unwrap_or_default())
             );
+        }
+        let content_type = if file.is_some() {
+            "application/octet-stream"
         } else {
-            req_b = req_b.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        }
-
-        req_b = apply_custom_headers(req_b, custom_headers, &url)?;
-        if let Some(etag) = &self.snapshot_etag {
-            req_b = req_b.header(IF_MATCH, etag);
-        }
-
-        if let Some(user) = &self.endpoint.user {
-            req_b = req_b.basic_auth(user, self.endpoint.password.as_ref());
-        }
+            "application/json"
+        };
+        let mut req_b = self.prepare_request(
+            &self.http_client,
+            method,
+            &url,
+            content_type,
+            custom_headers,
+        )?;
         if let Some(t) = override_timeout {
             req_b = req_b.timeout(t);
         }
@@ -865,10 +1022,12 @@ impl RedfishHttpClient {
             }
             Err(source) => return Err(RedfishError::NetworkError { url, source }),
         };
-        debug!(
-            "RX {status_code} {}",
-            truncate(&redact_sensitive_fields(&response_body), 1500)
-        );
+        if !self.redact_http_boot {
+            debug!(
+                "RX {status_code} {}",
+                truncate(&redact_sensitive_fields(&response_body), 1500)
+            );
+        }
 
         if !status_code.is_success() {
             if status_code == StatusCode::FORBIDDEN && !response_body.is_empty() {
@@ -1147,6 +1306,63 @@ fn redact_sensitive_fields(body: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn firmware_patch_reports_failures_before_dispatch() {
+        // Reserve the port throughout the call without ever listening on it.
+        // The explicit loopback proxy also keeps environment proxy settings out of this test.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        let pool = RedfishClientPool::builder()
+            .proxy(Some(format!("http://{addr}")))
+            .build()
+            .unwrap();
+        let mut redfish = pool
+            .create_standard_client(Endpoint {
+                host: addr.ip().to_string(),
+                port: Some(addr.port()),
+                ..Endpoint::default()
+            })
+            .unwrap();
+        let Err(error) = redfish
+            .client
+            .patch_once_with_reply(
+                "Systems/1",
+                serde_json::json!({"Boot":{"BootOrder":["Boot0001"]}}),
+                None,
+            )
+            .await
+        else {
+            panic!("a port that is not listening cannot accept a PATCH");
+        };
+        assert!(
+            matches!(error, FirmwareWriteError::NotSent(RedfishError::NetworkError { ref source, .. })
+                if source.is_connect() && !source.is_timeout()),
+            "{error}"
+        );
+
+        // A malformed local header fails before the same unreachable peer is
+        // contacted. Its value must not escape through the request error.
+        redfish.client.custom_headers.push((
+            HeaderName::from_static("forwarded"),
+            "private-header-marker\ninvalid".to_string(),
+        ));
+        let Err(error) = redfish
+            .client
+            .patch_once_with_reply("Systems/1", serde_json::json!({}), None)
+            .await
+        else {
+            panic!("an invalid header cannot be sent");
+        };
+        assert!(matches!(
+            error,
+            FirmwareWriteError::NotSent(RedfishError::InvalidValue { .. })
+        ));
+        assert!(!format!("{error:?}").contains("private-header-marker"));
+    }
 
     /// Log truncation must not panic before the caller receives a firmware error.
     #[test]

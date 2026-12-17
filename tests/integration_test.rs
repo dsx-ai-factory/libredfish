@@ -432,6 +432,234 @@ fn run_mockup_server(vendor_dir: &'static str, port: &'static str) -> anyhow::Re
     Ok(mockup_server)
 }
 
+/// Capture the library's diagnostics only while the Redfish call is polled.
+async fn capture_network_debug<T>(call: impl std::future::Future<Output = T>) -> (T, String) {
+    use std::sync::Mutex;
+    use tracing::instrument::WithSubscriber;
+
+    let logs = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_env_filter("libredfish::network=debug")
+            .with_ansi(false)
+            .with_writer(Mutex::new(Vec::<u8>::new()))
+            .finish(),
+    );
+    let result = call.with_subscriber(logs.clone()).await;
+    let bytes = logs
+        .downcast_ref::<Mutex<Vec<u8>>>()
+        .unwrap()
+        .lock()
+        .unwrap();
+    (result, String::from_utf8(bytes.clone()).unwrap())
+}
+
+/// A checked BIOS write takes values from the caller. It returns iLO's reply
+/// even when the status, headers and body tell different stories.
+async fn verify_hpe_checked_bios_write(redfish: &dyn Redfish) -> anyhow::Result<()> {
+    use libredfish::FirmwarePatchBodyError::{InvalidJson, Unreadable};
+    use serde_json::{json, Value};
+
+    const SETTINGS: &str = "Systems/1/Bios/settings/";
+    const TARGET: &str = "/redfish/v1/Systems/1/Bios/settings/";
+    let client = &redfish.std_redfish().client;
+    let (_, original) = client.get::<Value>(SETTINGS).await?;
+    // Start with an empty attribute map so an extra preset value cannot hide
+    // amongst the captured settings.
+    client.patch(SETTINGS, json!({"Attributes":null})).await?;
+    let attributes = HashMap::from([("Dhcpv4".to_string(), json!("Disabled"))]);
+    let reply = redfish.set_bios_checked(attributes.clone()).await?;
+    assert_eq!(reply.target, TARGET);
+    assert_eq!(reply.status, reqwest::StatusCode::NO_CONTENT);
+    assert!(matches!(reply.body, Ok(None)));
+    assert_eq!(
+        client.get::<Value>(SETTINGS).await?.1["Attributes"],
+        json!(attributes)
+    );
+
+    let refusal =
+        json!({"error":{"code":"Base.1.0.GeneralError","message":"private-firmware-text"}});
+    let other_task = json!({
+        "@odata.id":"/redfish/v1/TaskService/Tasks/42",
+        "Payload":{"HttpOperation":"POST","TargetUri":"/redfish/v1/Systems/other"}
+    });
+    let tasks = [
+        "/redfish/v1/TaskService/Tasks/42",
+        "/redfish/v1/TaskService/Tasks/41",
+        "/redfish/v1/TaskService/Tasks/42",
+    ];
+    let reads = || client.get::<Vec<String>>("Systems/1?mockGetRequests=true");
+    let before_reads = reads().await?.1;
+    let other_attributes =
+        HashMap::from([("AnotherAttribute".to_string(), json!("private-input"))]);
+    for (status, body, locations, body_error) in [
+        (200, &refusal, &[][..], None),
+        (202, &other_task, &tasks[..], None),
+        (202, &other_task, &tasks[..1], Some(Unreadable)),
+        (502, &refusal, &[][..], Some(InvalidJson)),
+        // A different reachable resource would accept a redirected PATCH.
+        (307, &refusal, &["/redfish/v1/Systems/1"][..], None),
+    ] {
+        let mut response = json!({"status":status,"body":body,"locations":locations});
+        match body_error {
+            Some(InvalidJson) => response["rawBody"] = json!("private-firmware-text"),
+            Some(Unreadable) => response["truncateBody"] = json!(true),
+            None => {}
+        }
+        client
+            .patch(SETTINGS, json!({"@mock.patchResponse":response}))
+            .await?;
+        let requests =
+            || client.get::<Vec<Vec<String>>>("Systems/1/Bios/settings?mockPatchRequests=true");
+        let before = requests().await?.1.len();
+        let (result, trace) =
+            capture_network_debug(redfish.set_bios_checked(other_attributes.clone())).await;
+        let reply = result?;
+        assert_eq!(reply.status.as_u16(), status);
+        let received = reply
+            .locations
+            .iter()
+            .map(|v| v.to_str())
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(received, locations);
+        assert!(trace.contains(&format!("RX {status}")));
+        assert!(!trace.contains("private-firmware-text"));
+        assert!(!trace.contains("private-input"));
+        assert!(!trace.contains("TaskService/Tasks"));
+        assert!(!format!("{reply:?}").contains("private-firmware-text"));
+        if let Some(expected) = body_error {
+            assert_eq!(reply.body, Err(expected));
+        } else {
+            assert_eq!(
+                reply.body.as_ref().expect("complete reply").as_ref(),
+                Some(body)
+            );
+        }
+        assert_eq!(requests().await?.1.len(), before + 1);
+    }
+    assert_eq!(
+        reads().await?.1,
+        before_reads,
+        "a checked write must not poll or rediscover"
+    );
+    assert_eq!(
+        client.get::<Value>(SETTINGS).await?.1["Attributes"],
+        json!(attributes)
+    );
+    client
+        .patch(SETTINGS, json!({"Attributes":original["Attributes"]}))
+        .await?;
+    Ok(())
+}
+
+/// The caller chooses every reference, including the head. A stale snapshot
+/// must not overwrite an independent edit, and a lost reply must not cause a replay.
+async fn verify_hpe_checked_boot_order(redfish: &dyn Redfish) -> anyhow::Result<()> {
+    use reqwest::header::HeaderValue;
+    use serde_json::{json, Value};
+
+    let client = &redfish.std_redfish().client;
+    let (_, original) = client.get::<Value>("Systems/1").await?;
+    let serve = |reply: Value| client.patch("Systems/1", json!({"@mock.getResponse":reply}));
+    // A trailing-slash alias serves a valid System too. Its revision must not
+    // be mistaken for the revision of the original PATCH target.
+    serve(
+        json!({"status":307,"headers":{"Location":"/redfish/v1/Systems/1/"},
+        "body":r#"{"Boot":{"BootOrder":[]}}"#}),
+    )
+    .await?;
+    assert!(matches!(
+        redfish.get_boot_order_snapshot().await,
+        Err(libredfish::FirmwareReadError(
+            libredfish::RedfishError::HTTPErrorCode {
+                status_code: reqwest::StatusCode::TEMPORARY_REDIRECT,
+                ..
+            }
+        ))
+    ));
+
+    // An unreported order cannot verify an empty replacement. When an empty
+    // array is reported, the header revision protects it even with a bad body tag.
+    serve(json!({"body":r#"{"Boot":{}}"#})).await?;
+    assert!(matches!(
+        redfish.get_boot_order_snapshot().await,
+        Err(libredfish::FirmwareReadError(
+            libredfish::RedfishError::JsonDeserializeError { .. }
+        ))
+    ));
+    serve(json!({"headers":{"ETag":"W/\"empty\""},
+        "body":r#"{"Boot":{"BootOrder":[]},"@odata.etag":false}"#}))
+    .await?;
+    let empty = redfish.get_boot_order_snapshot().await?;
+    assert!(empty.order.is_empty());
+    assert_eq!(empty.etag, Some(HeaderValue::from_static("W/\"empty\"")));
+
+    client.patch("Systems/1", json!({
+        "Boot":{"BootOrder":["network","disk"]}, "@odata.etag":"\"old\"",
+        "@mock.afterGet":{"Boot":{"BootOrder":["network","usb","disk"]}, "@odata.etag":"\"new\""}
+    })).await?;
+    let snapshot = redfish.get_boot_order_snapshot().await?;
+    assert_eq!(snapshot.order, ["network", "disk"]);
+    assert_eq!(snapshot.etag, Some(HeaderValue::from_static("\"old\"")));
+    let before_stale = hpe_patch_requests(redfish).await?.len();
+    let rejected = redfish
+        .set_boot_order_checked(snapshot.order, snapshot.etag)
+        .await?;
+    assert_eq!(rejected.status, reqwest::StatusCode::PRECONDITION_FAILED);
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before_stale..],
+        &[vec!["\"old\"".to_string()]]
+    );
+    let current = redfish.get_boot_order_snapshot().await?;
+    assert_eq!(current.order, ["network", "usb", "disk"]);
+    let mut order = current.order;
+    order.reverse();
+    let before = hpe_patch_requests(redfish).await?.len();
+    let invalid = redfish
+        .set_boot_order_checked(order.clone(), Some(HeaderValue::from_static("*")))
+        .await;
+    assert!(matches!(
+        invalid,
+        Err(libredfish::FirmwareWriteError::NotSent(
+            libredfish::RedfishError::InvalidValue { field, .. }
+        )) if field == "If-Match"
+    ));
+    assert_eq!(hpe_patch_requests(redfish).await?.len(), before);
+    let reply = redfish
+        .set_boot_order_checked(order.clone(), current.etag)
+        .await?;
+    assert_eq!(reply.status, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(reply.target, "/redfish/v1/Systems/1");
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec!["\"new\"".to_string()]]
+    );
+    assert_eq!(redfish.get_boot_order_snapshot().await?.order, order);
+
+    client
+        .patch(
+            "Systems/1",
+            json!({"@mock.patchResponse":{"disconnectAfterApply":true}}),
+        )
+        .await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    order.swap(1, 2);
+    let result = redfish.set_boot_order_checked(order.clone(), None).await;
+    assert!(matches!(
+        result,
+        Err(libredfish::FirmwareWriteError::Attempted(_))
+    ));
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[Vec::<String>::new()]
+    );
+    assert_eq!(redfish.get_boot_order_snapshot().await?.order, order);
+
+    client.patch("Systems/1", json!({
+        "Boot":{"BootOrder":original["Boot"]["BootOrder"]}, "@odata.etag":original["@odata.etag"]
+    })).await?;
+    Ok(())
+}
+
 /// Verify HPE's pending and active BIOS boundaries and the exact persistent
 /// HTTP target; a mock PATCH response alone proves neither.
 async fn verify_hpe_http_boot(redfish: &dyn libredfish::Redfish) -> anyhow::Result<()> {
@@ -1158,6 +1386,21 @@ async fn verify_hpe_conditional_boot_writes(
         ["Boot002C", "Boot002B", "Boot0013"]
     );
 
+    // The same endpoint wildcard is retained only when the checked caller
+    // supplies no condition; it must never accompany a specific revision.
+    let snapshot = custom.get_boot_order_snapshot().await?;
+    let before = hpe_patch_requests(redfish).await?.len();
+    for etag in [Some(snapshot.etag.unwrap()), None] {
+        let reply = custom
+            .set_boot_order_checked(snapshot.order.clone(), etag)
+            .await?;
+        assert_eq!(reply.status, reqwest::StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        &hpe_patch_requests(redfish).await?[before..],
+        &[vec!["\"exclusive\"".to_string()], vec!["*".to_string()]]
+    );
+
     for (status, body, post_refusal) in [
         // Preserve the authoritative status even when its body names POST.
         (
@@ -1242,6 +1485,56 @@ async fn verify_hpe_ordered_http_options(
             serde_json::json!({"BootOptionReference": null}),
         )
         .await?;
+    // Raw callers still see a missing reference and a missing display name;
+    // the firmware paths belong in the returned inventory, not in diagnostics.
+    let unlisted = redfish.get_boot_option_fields("4").await?;
+    assert!(unlisted.boot_option_reference.is_none());
+    assert!(unlisted.boot_option_enabled.is_none());
+    let (result, trace) = capture_network_debug(redfish.get_boot_option_fields("1")).await;
+    let fields = result?;
+    assert_eq!(fields.boot_option_enabled, Some(true));
+    assert_eq!(fields.display_name, None);
+    assert_eq!(
+        fields.uefi_device_path.as_deref(),
+        http["UefiDevicePath"].as_str()
+    );
+    assert!(trace.contains("RX 200"));
+    for diagnostic in [trace, format!("{fields:?}")] {
+        assert!(!diagnostic.contains("B83FD2D7F74A"));
+        assert!(!diagnostic.contains(http_resource));
+    }
+    assert!(matches!(redfish.get_boot_option_fields("1/another").await,
+        Err(libredfish::FirmwareReadError(libredfish::RedfishError::InvalidValue { field, .. }))
+            if field == "Id"));
+
+    // A checked read preserves the original licensing refusal for explicit
+    // inspection, without printing its body or member path on failure.
+    let refusal: serde_json::Value = serde_json::from_str(include_str!(
+        "mockups/hpe/redfish/v1/TaskService/Tasks/unlicensed/custom.json"
+    ))?;
+    client
+        .patch(
+            http_resource,
+            serde_json::json!({"@mock.getResponse":refusal}),
+        )
+        .await?;
+    let (result, trace) = capture_network_debug(redfish.get_boot_option_fields("1")).await;
+    let error = result.unwrap_err();
+    assert!(trace.contains("RX 403"));
+    for diagnostic in [trace, format!("{error}"), format!("{error:?}")] {
+        assert!(!diagnostic.contains("LicenseKeyRequired"));
+        assert!(!diagnostic.contains(http_resource));
+    }
+    let libredfish::RedfishError::HTTPErrorCode {
+        status_code,
+        response_body,
+        ..
+    } = error.0
+    else {
+        anyhow::bail!("expected the checked member's HTTP refusal");
+    };
+    assert_eq!(status_code, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(response_body, refusal["body"].as_str().unwrap());
     client
         .patch(
             "Systems/1/BootOptions/2",
@@ -1287,9 +1580,16 @@ async fn verify_hpe_ordered_http_options(
             )
             .await?;
         assert_eq!(redfish.is_http_boot_first(nic, v6).await?, ready, "{case}");
+        let (result, trace) = capture_network_debug(redfish.set_http_boot_first(nic, v6)).await;
+        assert!(result?.is_none(), "{case}");
+        assert!(trace.contains("RX 200"));
         assert!(
-            redfish.set_http_boot_first(nic, v6).await?.is_none(),
-            "{case}"
+            !trace.contains(http_resource),
+            "{case}: member path in trace"
+        );
+        assert!(
+            !trace.contains("B83FD2D7F74A"),
+            "{case}: device path in trace"
         );
         assert_eq!(redfish.get_system().await?.boot.boot_order, after, "{case}");
         assert!(redfish.is_http_boot_first(nic, v6).await?, "{case}");
@@ -2072,7 +2372,31 @@ async fn run_integration_test(
             })
             .await?;
 
+        verify_hpe_checked_bios_write(redfish.as_ref()).await?;
+        verify_hpe_checked_boot_order(redfish.as_ref()).await?;
         verify_hpe_http_boot(redfish.as_ref()).await?;
+
+        // Existing task callers need the firmware's reason for a 403, even
+        // though task payloads must not be echoed to the debug log.
+        let (result, trace) = capture_network_debug(redfish.get_task("unlicensed")).await;
+        let Err(libredfish::RedfishError::HTTPErrorCode {
+            status_code,
+            response_body,
+            ..
+        }) = result
+        else {
+            anyhow::bail!("expected the iLO task's HTTP error")
+        };
+        assert_eq!(status_code, reqwest::StatusCode::FORBIDDEN);
+        assert!(response_body.to_ascii_lowercase().contains("not licensed"));
+        let body: serde_json::Value = serde_json::from_str(&response_body)?;
+        let message_id = "iLO.2.15.LicenseKeyRequired";
+        assert_eq!(
+            body["error"]["@Message.ExtendedInfo"][0]["MessageId"],
+            message_id
+        );
+        assert!(trace.contains("RX 403"));
+        assert!(!trace.contains(message_id));
     }
 
     // Dell mockups use the patch_response.json side-file mechanism in the
