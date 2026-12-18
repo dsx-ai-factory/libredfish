@@ -71,11 +71,8 @@ impl std::fmt::Debug for RedfishClientPoolBuilder {
 }
 
 impl RedfishClientPoolBuilder {
-    /// Prevents the Redfish Client from accepting self signed certificates
-    /// and other invalid certificates.
-    ///
-    /// By default self signed certificates will be accepted, since BMCs usually
-    /// use those.
+    /// Disables server certificate verification for this pool.
+    /// To trust a private BMC CA, use [`Self::add_root_certificates`].
     pub fn danger_accept_invalid_certs(mut self) -> Self {
         self.accept_invalid_certs = true;
         self
@@ -162,12 +159,7 @@ impl RedfishClientPoolBuilder {
             .map_err(|e| RedfishError::GenericError {
                 error: format!("Failed to build RedfishClientPool HTTP client: {}", e),
             })?;
-        let pool = RedfishClientPool {
-            http_client,
-            retry_mutations: true,
-        };
-
-        Ok(pool)
+        Ok(RedfishClientPool::from_http_client(http_client))
     }
 }
 
@@ -217,6 +209,19 @@ pub struct RedfishClientPool {
 }
 
 impl RedfishClientPool {
+    /// Uses an already configured reqwest client for all endpoints in the pool.
+    ///
+    /// The supplied client controls TLS, trust roots, client identity, proxies,
+    /// and transport timeouts. Configure those on the client before passing it
+    /// here. This allows pools with different TLS policies in the same process.
+    /// Redfish's request retry policy is the same as for [`Self::builder`].
+    pub fn from_http_client(http_client: HttpClient) -> Self {
+        Self {
+            http_client,
+            retry_mutations: true,
+        }
+    }
+
     /// Returns a view that disables libredfish's network-error retry for non-GET requests.
     ///
     /// Use when a failed mutation may already have reached the BMC. The view
@@ -239,7 +244,6 @@ impl RedfishClientPool {
         RedfishClientPoolBuilder {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             timeout: DEFAULT_TIMEOUT,
-            // BMCs often have a self-signed cert, so usually this has to be true
             accept_invalid_certs: false,
             proxy: None,
             identity: None,
