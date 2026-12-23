@@ -20,6 +20,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 use serde::{Deserialize, Serialize};
+use serde_with::{serde_as, DefaultOnError};
 
 use super::{Firmware, ODataId, ODataLinks, ResourceStatus};
 
@@ -410,19 +411,48 @@ pub struct Storage {
     pub volumes: Option<ODataId>,
     pub status: Option<ResourceStatus>,
 }
+
+/// SmcDriveExtensions reports degrees and the percentage of drive life used.
+/// Keep each optional reading independent of the other.
+#[serde_as]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct OemSmc {
-    #[serde(flatten)]
+    #[serde(default)]
+    #[serde_as(deserialize_as = "DefaultOnError")]
     pub temperature: Option<f64>,
+    #[serde(default)]
+    #[serde_as(deserialize_as = "DefaultOnError")]
     pub percentage_drive_life_used: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", from = "DriveOemFields")]
 pub struct Oem {
-    #[serde(flatten)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supermicro: Option<OemSmc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DriveOemFields {
+    supermicro: Option<serde_json::Value>,
+    #[serde(flatten)]
+    legacy: OemSmc,
+}
+
+impl From<DriveOemFields> for Oem {
+    fn from(fields: DriveOemFields) -> Self {
+        // Older releases serialized PercentageDriveLifeUsed directly under Oem.
+        // A top-level Temperature alone does not identify a Supermicro drive.
+        let supermicro = match fields.supermicro {
+            // Serde also accepts arrays as positional structs. Only use named readings.
+            Some(block) if block.is_object() => serde_json::from_value(block).ok(),
+            None if fields.legacy.percentage_drive_life_used.is_some() => Some(fields.legacy),
+            _ => None,
+        };
+        Self { supermicro }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -479,6 +509,111 @@ pub struct StorageDevice {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn supermicro_drive_metrics_match_the_bmc_response() {
+        let json = include_str!(concat!(
+            "../../tests/mockups/supermicro/redfish/v1/Chassis/",
+            "NVMeSSD.0.Group.0.StorageBackplane/Drives/Disk.Bay.0/index.json"
+        ));
+        let drive: super::Drives = serde_json::from_str(json).unwrap();
+        let metrics = drive.oem.unwrap().supermicro.unwrap();
+        assert_eq!(metrics.temperature, Some(37.0));
+        assert_eq!(metrics.percentage_drive_life_used, Some(0.0));
+    }
+
+    #[test]
+    fn supermicro_drive_metrics_keep_used_and_remaining_life_separate() {
+        let drive: super::Drives = serde_json::from_value(serde_json::json!({
+            "@odata.type": "#Drive.v1_16_0.Drive",
+            "@odata.id": "/redfish/v1/Chassis/1/Drives/1",
+            "PredictedMediaLifeLeftPercent": 57,
+            "Oem": {
+                "PercentageDriveLifeUsed": 9,
+                "Supermicro": {"Temperature": 41.5, "PercentageDriveLifeUsed": 23.75}
+            }
+        }))
+        .unwrap();
+        assert_eq!(drive.predicted_media_life_left_percent, Some(57.0));
+        let oem = drive.oem.unwrap();
+        let metrics = oem.supermicro.as_ref().unwrap();
+        assert_eq!(metrics.percentage_drive_life_used, Some(23.75));
+        assert_eq!(metrics.temperature, Some(41.5));
+        assert_eq!(
+            serde_json::to_value(oem).unwrap(),
+            serde_json::json!({"Supermicro": {"Temperature": 41.5, "PercentageDriveLifeUsed": 23.75}})
+        );
+    }
+
+    #[test]
+    fn supermicro_drive_metrics_accept_legacy_flat_wear() {
+        let oem: super::Oem = serde_json::from_str(r#"{"PercentageDriveLifeUsed":31}"#).unwrap();
+        assert_eq!(
+            oem.supermicro.unwrap().percentage_drive_life_used,
+            Some(31.0)
+        );
+    }
+
+    #[test]
+    fn supermicro_drive_metrics_ignore_unrelated_oem_data() {
+        for json in [
+            r#"{}"#,
+            r#"{"Supermicro":null}"#,
+            r#"{"Temperature":39}"#,
+            r#"{"Other":{"Temperature":41}}"#,
+        ] {
+            let oem: super::Oem = serde_json::from_str(json).unwrap();
+            assert!(oem.supermicro.is_none(), "{json}");
+        }
+    }
+
+    #[test]
+    fn supermicro_drive_metrics_ignore_invalid_blocks_without_losing_the_drive() {
+        use serde_json::json;
+
+        for block in [json!("N/A"), json!(42), json!(false), json!([42, 18])] {
+            let drive: super::Drives = serde_json::from_value(json!({
+                "@odata.type": "#Drive.v1_16_0.Drive",
+                "@odata.id": "/redfish/v1/Chassis/1/Drives/1",
+                "CapacityBytes": 8192,
+                "PredictedMediaLifeLeftPercent": 57.5,
+                "Oem": {"Supermicro": block}
+            }))
+            .unwrap();
+            assert!(drive.oem.unwrap().supermicro.is_none(), "{block}");
+            assert_eq!(drive.capacity_bytes, Some(8192));
+            assert_eq!(drive.predicted_media_life_left_percent, Some(57.5));
+        }
+    }
+
+    #[test]
+    fn supermicro_drive_metrics_accept_partial_readings() {
+        for (json, temperature, used) in [
+            (
+                r#"{"Temperature":null,"PercentageDriveLifeUsed":12}"#,
+                None,
+                Some(12.0),
+            ),
+            (
+                r#"{"Temperature":39,"PercentageDriveLifeUsed":null}"#,
+                Some(39.0),
+                None,
+            ),
+            (
+                r#"{"Temperature":"N/A","PercentageDriveLifeUsed":9}"#,
+                None,
+                Some(9.0),
+            ),
+            (r#"{"Temperature":41}"#, Some(41.0), None),
+        ] {
+            let metrics: super::OemSmc = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                (metrics.temperature, metrics.percentage_drive_life_used),
+                (temperature, used),
+                "{json}"
+            );
+        }
+    }
+
     #[test]
     fn test_storage_logical_drives_parser() {
         let test_data = include_str!("testdata/logical-drives.json");
