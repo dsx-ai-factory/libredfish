@@ -21,6 +21,7 @@ const GET_REQUEST: &str = "GET /redfish/v1/Systems/1/ HTTP/1.1";
 const DELETE_REQUEST: &str = "DELETE /redfish/v1/AccountService/Accounts/test HTTP/1.1";
 const ACCOUNTS_REQUEST: &str =
     "GET /redfish/v1/AccountService/Accounts?$expand=.($levels=1) HTTP/1.1";
+const STORAGE_REQUEST: &str = "GET /redfish/v1/Systems/1/Storage/?$expand=.($levels=1) HTTP/1.1";
 
 struct Server {
     port: u16,
@@ -68,7 +69,14 @@ async fn client_with_transport(
 }
 
 async fn accounts_client(status: u16, accounts: Value) -> (RedfishStandard, Server) {
-    serve(json!({"Id": "1"}), status, Some(accounts), pool(), None).await
+    serve(
+        json!({"Id": "1"}),
+        status,
+        Some((ACCOUNTS_REQUEST, accounts)),
+        pool(),
+        None,
+    )
+    .await
 }
 
 // Record every complete request and accept the expected writes. The selected
@@ -76,7 +84,7 @@ async fn accounts_client(status: u16, accounts: Value) -> (RedfishStandard, Serv
 async fn serve(
     mut system: Value,
     status: u16,
-    accounts: Option<Value>,
+    collection: Option<(&'static str, Value)>,
     pool: RedfishClientPool,
     truncate_response_to: Option<&'static str>,
 ) -> (RedfishStandard, Server) {
@@ -176,8 +184,10 @@ async fn serve(
                     )
                 } else if first == GET_REQUEST || first == "PATCH /redfish/v1/Systems/1 HTTP/1.1" {
                     (status, system.to_string())
-                } else if let (ACCOUNTS_REQUEST, Some(accounts)) = (first.as_str(), &accounts) {
-                    (status, accounts.to_string())
+                } else if let Some((_, body)) =
+                    collection.as_ref().filter(|(request, _)| first == *request)
+                {
+                    (status, body.to_string())
                 } else if first == "PATCH /redfish/v1/Chassis/SMM_0 HTTP/1.1" {
                     (204, String::new())
                 } else if first == RESET_REQUEST || first == DELETE_REQUEST {
@@ -475,6 +485,114 @@ async fn vera_rubin_explicit_on_allows_nic_patch() {
             json!({"Oem": {"Nvidia": {"HostManagementNetworkAccess": target.is_enabled()}}})
         );
     }
+}
+
+async fn storage_client(status: u16, body: Value) -> (RedfishStandard, Server) {
+    serve(
+        json!({"Id": "1"}),
+        status,
+        Some((STORAGE_REQUEST, body)),
+        pool(),
+        None,
+    )
+    .await
+}
+
+fn empty_storage() -> Value {
+    json!({
+        "@odata.id": "/redfish/v1/Systems/1/Storage",
+        "@odata.type": "#StorageCollection.StorageCollection",
+        "Name": "Storage",
+        "Members": [],
+        "Members@odata.count": 0
+    })
+}
+
+#[tokio::test]
+async fn get_drives_metrics_preserves_empty_and_unsupported_collections() {
+    let viking =
+        include_str!("../tests/mockups/nvidia_viking/redfish/v1/Systems/DGX/Storage/index.json");
+    let dpu =
+        include_str!("../tests/mockups/nvidia_dpu/redfish/v1/Systems/Bluefield/Storage/index.json");
+    let mut absent = empty_storage();
+    absent.as_object_mut().unwrap().remove("Members");
+    for (status, body) in [
+        (200, empty_storage()),
+        (200, absent),
+        (200, serde_json::from_str(dpu).unwrap()),
+        (200, serde_json::from_str(viking).unwrap()),
+        (404, json!({})),
+    ] {
+        let (standard, server) = storage_client(status, body).await;
+        assert!(standard.get_drives_metrics().await.unwrap().is_empty());
+        assert_eq!(server.requests.lock().unwrap()[0].0, STORAGE_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn get_drives_metrics_reports_storage_read_failures() {
+    for status in [503, 500, 501, 429] {
+        let (standard, server) = storage_client(status, json!({})).await;
+        let result = standard.get_drives_metrics().await;
+        assert!(
+            matches!(&result, Err(RedfishError::HTTPErrorCode { status_code, .. })
+                if status_code.as_u16() == status),
+            "status {status}: {result:?}"
+        );
+        assert_eq!(server.requests.lock().unwrap()[0].0, STORAGE_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn get_drives_metrics_reports_network_failures() {
+    let (standard, mut server) = storage_client(200, empty_storage()).await;
+    server.finish().await;
+    assert!(matches!(
+        standard.get_drives_metrics().await,
+        Err(RedfishError::NetworkError { .. })
+    ));
+}
+
+#[tokio::test]
+async fn get_drives_metrics_reports_invalid_collections() {
+    let mut missing = empty_storage();
+    missing["Members@odata.count"] = json!(1);
+    missing.as_object_mut().unwrap().remove("Members");
+    let (standard, _server) = storage_client(200, missing).await;
+    assert!(matches!(
+        standard.get_drives_metrics().await,
+        Err(RedfishError::MissingKey { key, .. }) if key == "Members"
+    ));
+
+    let mut invalid = empty_storage();
+    invalid["Members@odata.count"] = json!(1);
+    invalid["Members"] = Value::Null;
+    let (standard, _server) = storage_client(200, invalid).await;
+    assert!(matches!(
+        standard.get_drives_metrics().await,
+        Err(RedfishError::GenericError { .. })
+    ));
+
+    let (standard, _server) =
+        storage_client(200, json!({"@odata.type": "#Drive.v1_16_0.Drive"})).await;
+    assert!(matches!(
+        standard.get_drives_metrics().await,
+        Err(RedfishError::TypeMismatch { .. })
+    ));
+}
+
+#[tokio::test]
+async fn get_drives_metrics_reports_a_missing_individual_drive() {
+    let mut storage = empty_storage();
+    storage["Members@odata.count"] = json!(1);
+    storage["Members"] = json!([{
+        "@odata.id": "/redfish/v1/Systems/1/Storage/1",
+        "@odata.type": "#Storage.v1_10_0.Storage",
+        "Drives": [{"@odata.id": "/redfish/v1/Systems/1/Storage/1/Drives/1"}]
+    }]);
+    let (standard, server) = storage_client(200, storage).await;
+    assert!(standard.get_drives_metrics().await.unwrap_err().not_found());
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
 /// Credential checks read the account collection, so a rejected or unreadable
