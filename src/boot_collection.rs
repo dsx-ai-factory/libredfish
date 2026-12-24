@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Yunova Co., Ltd. All rights reserved.
 // SPDX-License-Identifier: MIT
 //! Complete, finite BootOptions reads for BMCs without collection expansion.
 
