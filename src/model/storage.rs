@@ -445,11 +445,20 @@ impl From<DriveOemFields> for Oem {
     fn from(fields: DriveOemFields) -> Self {
         // Older releases serialized PercentageDriveLifeUsed directly under Oem.
         // A top-level Temperature alone does not identify a Supermicro drive.
-        let supermicro = match fields.supermicro {
-            // Serde also accepts arrays as positional structs. Only use named readings.
-            Some(block) if block.is_object() => serde_json::from_value(block).ok(),
+        // Serde also accepts arrays as positional structs. Only use named readings.
+        let nested = fields
+            .supermicro
+            .filter(serde_json::Value::is_object)
+            .and_then(|block| serde_json::from_value::<OemSmc>(block).ok());
+        let supermicro = match nested {
+            Some(mut readings) => {
+                readings.percentage_drive_life_used = readings
+                    .percentage_drive_life_used
+                    .or(fields.legacy.percentage_drive_life_used);
+                Some(readings)
+            }
             None if fields.legacy.percentage_drive_life_used.is_some() => Some(fields.legacy),
-            _ => None,
+            None => None,
         };
         Self { supermicro }
     }
@@ -551,6 +560,29 @@ mod test {
             oem.supermicro.unwrap().percentage_drive_life_used,
             Some(31.0)
         );
+    }
+
+    #[test]
+    fn supermicro_drive_metrics_use_flat_wear_only_when_needed() {
+        use serde_json::json;
+
+        for (block, temperature, wear) in [
+            (json!("N/A"), None, 42.5),
+            (json!([33, 9]), None, 42.5),
+            (json!({}), None, 42.5),
+            (json!({"Temperature": 37}), Some(37.0), 42.5),
+            (json!({"PercentageDriveLifeUsed": "N/A"}), None, 42.5),
+            (json!({"PercentageDriveLifeUsed": 0}), None, 0.0),
+        ] {
+            let oem: super::Oem = serde_json::from_value(json!({
+                "PercentageDriveLifeUsed": 42.5,
+                "Supermicro": block,
+            }))
+            .unwrap();
+            let metrics = oem.supermicro.unwrap();
+            assert_eq!(metrics.percentage_drive_life_used, Some(wear), "{block}");
+            assert_eq!(metrics.temperature, temperature, "{block}");
+        }
     }
 
     #[test]
