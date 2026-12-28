@@ -50,6 +50,14 @@ fn isolated_http_span() -> tracing::Span {
     tracing::info_span!(parent: None, "http_isolated", logfmt.suppress = true)
 }
 
+// Redirect and retry policies belong to the reqwest client. Resource
+// snapshots and checked firmware writes need the original peer's reply.
+fn original_response_builder(builder: HttpClientBuilder) -> HttpClientBuilder {
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+}
+
 pub struct RedfishClientPoolBuilder {
     connect_timeout: Duration,
     timeout: Duration,
@@ -80,11 +88,8 @@ impl std::fmt::Debug for RedfishClientPoolBuilder {
 }
 
 impl RedfishClientPoolBuilder {
-    /// Prevents the Redfish Client from accepting self signed certificates
-    /// and other invalid certificates.
-    ///
-    /// By default self signed certificates will be accepted, since BMCs usually
-    /// use those.
+    /// Disables server certificate verification for this pool.
+    /// To trust a private BMC CA, use [`Self::add_root_certificates`].
     pub fn danger_accept_invalid_certs(mut self) -> Self {
         self.accept_invalid_certs = true;
         self
@@ -140,14 +145,9 @@ impl RedfishClientPoolBuilder {
 
     /// Builds a Redfish Client Network Configuration
     pub fn build(&self) -> Result<RedfishClientPool, RedfishError> {
-        // Redirect and retry policies belong to the reqwest client, not a
-        // request. A resource snapshot and its checked write need the first reply.
         let http_client = self.build_client(HttpClientBuilder::new())?;
-        let original_response_client = self.build_client(
-            HttpClientBuilder::new()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never()),
-        )?;
+        let original_response_client =
+            self.build_client(original_response_builder(HttpClientBuilder::new()))?;
         Ok(RedfishClientPool {
             http_client,
             original_response_client,
@@ -237,6 +237,22 @@ pub struct RedfishClientPool {
 }
 
 impl RedfishClientPool {
+    /// Builds a pool using a fresh caller-configured reqwest builder for each transport.
+    ///
+    /// The factory is called twice. Apply the same TLS, trust roots, client identity,
+    /// proxy, and timeout settings to each builder it returns. The library disables
+    /// redirects and reqwest retries for the original-response transport used by
+    /// resource snapshots and checked firmware writes.
+    pub fn from_http_client_builder(
+        builder: impl Fn() -> HttpClientBuilder,
+    ) -> Result<Self, RedfishError> {
+        Ok(Self {
+            http_client: builder().build()?,
+            original_response_client: original_response_builder(builder()).build()?,
+            retry_mutations: true,
+        })
+    }
+
     /// Returns a view that disables libredfish's network-error retry for non-GET requests.
     ///
     /// Use when a failed mutation may already have reached the BMC. The view
@@ -259,7 +275,6 @@ impl RedfishClientPool {
         RedfishClientPoolBuilder {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             timeout: DEFAULT_TIMEOUT,
-            // BMCs often have a self-signed cert, so usually this has to be true
             accept_invalid_certs: false,
             proxy: None,
             identity: None,

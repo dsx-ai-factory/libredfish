@@ -56,6 +56,7 @@ const TASK_CANCELLATION_PORT: &str = "8746";
 const TASK_TRANSITIONED_JOB_PORT: &str = "8748";
 const DELL_PORT: &str = "8733";
 const HPE_PORT: &str = "8734";
+const HPE_CUSTOM_TRANSPORT_PORT: &str = "8749";
 const LENOVO_PORT: &str = "8735";
 const NVIDIA_DPU_PORT: &str = "8736";
 const NVIDIA_DPU_BF4_PORT: &str = "8747";
@@ -113,6 +114,26 @@ async fn test_hpe() -> Result<(), anyhow::Error> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn test_hpe_custom_transport_preserves_original_reply() -> anyhow::Result<()> {
+    let _server = run_mockup_server("hpe", HPE_CUSTOM_TRANSPORT_PORT)?;
+    let ca = reqwest::Certificate::from_pem(include_bytes!("cert.pem"))?;
+    let pool = libredfish::RedfishClientPool::from_http_client_builder(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .add_root_certificate(ca.clone())
+    })?;
+    let redfish = pool
+        .create_client(libredfish::Endpoint {
+            host: "127.0.0.1".to_string(),
+            port: Some(HPE_CUSTOM_TRANSPORT_PORT.parse()?),
+            ..Default::default()
+        })
+        .await?;
+    verify_hpe_checked_bios_write(redfish.as_ref()).await
 }
 
 #[tokio::test]
