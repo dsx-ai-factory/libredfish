@@ -1844,21 +1844,37 @@ impl RedfishStandard {
         Ok(body)
     }
 
-    /// Query the drives status from the server
+    /// Query drive status, returning no drives if the system does not expose storage.
     pub async fn get_drives_metrics(&self) -> Result<Vec<Drives>, RedfishError> {
-        let mut drives: Vec<Drives> = Vec::new();
-
-        let storages: Vec<Storage> = self
+        let collection = match self
             .get_collection(ODataId {
                 odata_id: format!("/redfish/v1/Systems/{}/Storage/", self.system_id()),
             })
             .await
-            .and_then(|c| c.try_get::<Storage>())
-            .into_iter()
-            .flat_map(|rc| rc.members)
-            .collect();
+        {
+            Ok(collection) => collection,
+            Err(err) if err.not_found() => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
 
-        for storage in storages {
+        // Viking returns only OData metadata. BlueField reports zero members as null.
+        // Neither response should hide a failure to decode a non-empty collection.
+        let body = &collection.body;
+        let metadata_only = body.keys().all(|key| key.starts_with("@odata."));
+        let empty = body
+            .get("Members@odata.count")
+            .is_some_and(|count| count == 0)
+            && body.get("Members").is_none_or(serde_json::Value::is_null);
+        if (metadata_only || empty)
+            && body
+                .get("@odata.type")
+                .is_some_and(|kind| kind == "#StorageCollection.StorageCollection")
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut drives = Vec::new();
+        for storage in collection.try_get::<Storage>()?.members {
             if let Some(d) = storage.drives {
                 for drive in d {
                     if drive.odata_id.contains("USB") {
