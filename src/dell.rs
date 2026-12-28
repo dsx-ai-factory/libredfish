@@ -48,7 +48,28 @@ use crate::{
 
 const UEFI_PASSWORD_NAME: &str = "SetupPassword";
 
+const TPM_SETTINGS: [&str; 3] = ["TpmSecurity", "Tpm2Hierarchy", "Tpm2Algorithm"];
+
 const MAX_ACCOUNT_ID: u8 = 16;
+
+/// Whether the BIOS states it has no TPM module: `TpmInfo` reads "No TPM present" and none of
+/// [`TPM_SETTINGS`] is reported. Only then are the TPM settings and the TPM clear skipped; iDRAC
+/// rejects a whole BIOS write that names an attribute its BIOS lacks.
+fn tpm_absent(bios: &serde_json::Value) -> bool {
+    TPM_SETTINGS.iter().all(|key| bios.get(key).is_none())
+        && bios.get("TpmInfo").and_then(|v| v.as_str()) == Some("No TPM present")
+}
+
+fn drop_tpm_settings(request: &mut HashMap<String, serde_json::Value>) {
+    if let Some(attributes) = request
+        .get_mut("Attributes")
+        .and_then(|a| a.as_object_mut())
+    {
+        for key in TPM_SETTINGS {
+            attributes.remove(key);
+        }
+    }
+}
 
 /// Match a Dell `NetworkDeviceFunction` against a [`BootInterfaceRef`].
 ///
@@ -264,7 +285,8 @@ impl Redfish for Bmc {
             let nic_slot = self.nic_slot_for(boot_interface).await?;
 
             // dell idrac requires applying all bios settings at once.
-            let machine_settings = self.machine_setup_attrs(&nic_slot).await?;
+            let bios = self.s.bios_attributes().await?;
+            let machine_settings = self.machine_setup_attrs(&nic_slot, &bios);
             let set_machine_attrs = dell::SetBiosAttrs {
                 redfish_settings_apply_time: apply_time,
                 attributes: machine_settings,
@@ -293,6 +315,11 @@ impl Redfish for Bmc {
                         set_machine_attrs.extend(extra_values.clone());
                     }
                 }
+            }
+
+            // After the profile merge, which can replace the whole attribute map.
+            if tpm_absent(&bios) {
+                drop_tpm_settings(&mut set_machine_attrs);
             }
 
             let url = format!("Systems/{}/Bios/Settings/", self.s.system_id());
@@ -640,6 +667,14 @@ impl Redfish for Bmc {
 
     fn clear_tpm<'a>(&'a self) -> crate::RedfishFuture<'a, Result<(), RedfishError>> {
         Box::pin(async move {
+            if self
+                .s
+                .bios_attributes()
+                .await
+                .is_ok_and(|bios| tpm_absent(&bios))
+            {
+                return Ok(());
+            }
             self.delete_job_queue().await?;
 
             let apply_time = dell::SetSettingsApplyTime {
@@ -1069,7 +1104,7 @@ impl Bmc {
         let bios = self.s.bios_attributes().await?;
         let nic_slot = self.nic_slot_for(boot_interface).await?;
 
-        let mut expected_attrs = self.machine_setup_attrs(&nic_slot).await?;
+        let mut expected_attrs = self.machine_setup_attrs(&nic_slot, &bios);
 
         expected_attrs.tpm2_hierarchy = dell::Tpm2HierarchySettings::Enabled;
 
@@ -1138,17 +1173,19 @@ impl Bmc {
             expected_attrs.sriov_global_enable,
             EnabledDisabled
         );
-        diff!("TpmSecurity", expected_attrs.tpm_security, OnOff);
-        diff!(
-            "Tpm2Hierarchy",
-            expected_attrs.tpm2_hierarchy,
-            dell::Tpm2HierarchySettings
-        );
-        diff!(
-            "Tpm2Algorithm",
-            expected_attrs.tpm2_algorithm,
-            dell::Tpm2Algorithm
-        );
+        if !tpm_absent(&bios) {
+            diff!("TpmSecurity", expected_attrs.tpm_security, OnOff);
+            diff!(
+                "Tpm2Hierarchy",
+                expected_attrs.tpm2_hierarchy,
+                dell::Tpm2HierarchySettings
+            );
+            diff!(
+                "Tpm2Algorithm",
+                expected_attrs.tpm2_algorithm,
+                dell::Tpm2Algorithm
+            );
+        }
         diff!(
             "HttpDev1EnDis",
             expected_attrs.http_device_1_enabled_disabled,
@@ -1793,12 +1830,11 @@ impl Bmc {
         }
     }
 
-    async fn machine_setup_attrs(
+    fn machine_setup_attrs(
         &self,
         nic_slot: &str,
-    ) -> Result<dell::MachineBiosAttrs, RedfishError> {
-        let curr_bios_attributes = self.s.bios_attributes().await?;
-
+        curr_bios_attributes: &serde_json::Value,
+    ) -> dell::MachineBiosAttrs {
         let boot_seq_retry = curr_bios_attributes
             .get("BootSeqRetry")
             .is_some()
@@ -1840,7 +1876,7 @@ impl Bmc {
             )
         };
 
-        Ok(dell::MachineBiosAttrs {
+        dell::MachineBiosAttrs {
             boot_seq_retry,
             in_band_manageability_interface: EnabledDisabled::Disabled,
             uefi_variable_access: dell::UefiVariableAccessSettings::Standard,
@@ -1862,7 +1898,7 @@ impl Bmc {
             // We used to use this to disable all boot options other than the PXE boot option we wanted
             // We found that it can cause the boot disk option to be disabled in the termination flow.
             set_boot_order_dis: String::new(),
-        })
+        }
     }
 
     /// Dells endpoint to change the UEFI password has a bug for updating it once it is set.
@@ -2393,8 +2429,8 @@ impl std::fmt::Display for XmlPcdata<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_option_name_matches, boot_order_settings_payload, nw_dev_func_matches, Bmc,
-        BossControllerStorage, XmlPcdata,
+        boot_option_name_matches, boot_order_settings_payload, drop_tpm_settings,
+        nw_dev_func_matches, tpm_absent, Bmc, BossControllerStorage, XmlPcdata,
     };
     use crate::model::network_device_function::{Ethernet, NetworkDeviceFunction};
     use crate::{BootInterfaceRef, Endpoint, RedfishClientPool};
@@ -2810,6 +2846,38 @@ mod tests {
         assert_eq!(
             xml,
             r#"<Attribute Name="OldSetupPassword">a&amp;&lt;b&gt;c</Attribute>"#
+        );
+    }
+
+    #[test]
+    fn tpm_settings_are_skipped_only_when_the_bios_says_no_tpm() {
+        assert!(tpm_absent(
+            &json!({"TpmInfo": "No TPM present", "TpmPpiBypassClear": "Disabled"})
+        ));
+        assert!(!tpm_absent(&json!({})));
+        assert!(!tpm_absent(
+            &json!({"TpmInfo": "Type: 2.0", "TpmSecurity": "On"})
+        ));
+        assert!(!tpm_absent(
+            &json!({"TpmInfo": "No TPM present", "TpmSecurity": "Off"})
+        ));
+        assert!(!tpm_absent(
+            &json!({"TpmInfo": "No TPM present", "Tpm2Algorithm": "SHA256"})
+        ));
+    }
+
+    #[test]
+    fn only_the_tpm_settings_are_dropped() {
+        let mut request: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+            "@Redfish.SettingsApplyTime": {"@Redfish.OperationApplyTime": "OnReset"},
+            "Attributes": {"SriovGlobalEnable": "Enabled", "TpmSecurity": "On",
+                           "Tpm2Hierarchy": "Clear", "Tpm2Algorithm": "SHA256"}
+        }))
+        .unwrap();
+        drop_tpm_settings(&mut request);
+        assert_eq!(
+            request["Attributes"],
+            json!({"SriovGlobalEnable": "Enabled"})
         );
     }
 }
