@@ -57,6 +57,7 @@ use crate::{
 const UEFI_PASSWORD_NAME: &str = "UefiAdminPassword";
 const GENERAL_BOOT_ORDER_HARD_DISK: &str = "Hard Disk";
 
+mod boot_disk;
 #[cfg(test)]
 mod lockdown_tests;
 
@@ -761,24 +762,60 @@ impl Redfish for Bmc {
         boot_interface: crate::BootInterfaceRef<'a>,
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
         Box::pin(async move {
-            // Check if Network is first in the boot order
-            let system = self.get_system().await?;
-            let Some(first_boot_id) = system.boot.boot_order.first() else {
-                return Ok(false);
-            };
-            let boot_first = self.get_boot_option(first_boot_id).await?;
-            if boot_first.name != "Network" {
+            Ok(self.is_network_boot_order_setup(boot_interface).await?
+                && self.is_general_boot_order_hard_disk_present().await?)
+        })
+    }
+
+    fn is_force_restart_warm<'a>(&'a self) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
+        Box::pin(async move { Ok(!self.is_disk_boot_qualified().await?) })
+    }
+
+    fn set_boot_order_dpu_first_with_disk<'a>(
+        &'a self,
+        boot_interface: crate::BootInterfaceRef<'a>,
+        enable_disk_boot: Option<bool>,
+    ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+        let Some(enable) = enable_disk_boot else {
+            return self.set_boot_order_dpu_first(boot_interface);
+        };
+        Box::pin(async move {
+            if !self.is_disk_boot_qualified().await? {
+                return Err(RedfishError::NotSupported(
+                    "set_boot_order_dpu_first_with_disk".to_string(),
+                ));
+            }
+            let jid = self.set_boot_order_dpu_first(boot_interface).await?;
+            // Its own PATCH: the BIOS drops a whole pending batch over one
+            // attribute it rejects.
+            let (_, pending) = self.boot_order_slots().await?;
+            if !boot_disk::is_layout(&pending, enable) {
+                let slots = boot_disk::layout(&pending, enable, "Bios/Pending")?;
+                self.set_bios(boot_disk::slot_attributes(&slots)).await?;
+            }
+            Ok(jid)
+        })
+    }
+
+    fn is_boot_order_setup_with_disk<'a>(
+        &'a self,
+        boot_interface: crate::BootInterfaceRef<'a>,
+        enable_disk_boot: Option<bool>,
+    ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
+        let Some(enable) = enable_disk_boot else {
+            return self.is_boot_order_setup(boot_interface);
+        };
+        Box::pin(async move {
+            if !self.is_disk_boot_qualified().await? {
+                return Err(RedfishError::NotSupported(
+                    "is_boot_order_setup_with_disk".to_string(),
+                ));
+            }
+            if !self.is_network_boot_order_setup(boot_interface).await? {
                 return Ok(false);
             }
-
-            // Check if the specific MAC address is first in the network boot order
-            let mac = crate::resolve_boot_interface_mac(self, boot_interface).await?;
-            let (expected, actual) = self.get_expected_and_actual_first_boot_option(&mac).await?;
-            if expected.is_none() || expected != actual {
-                return Ok(false);
-            }
-
-            self.is_general_boot_order_hard_disk_present().await
+            let (current, _) = self.boot_order_slots().await?;
+            Ok(boot_disk::is_layout(&current, enable))
         })
     }
 
@@ -794,6 +831,47 @@ impl Redfish for Bmc {
 }
 
 impl Bmc {
+    /// Is `Network` the first boot option, with `boot_interface` first among
+    /// the network boot options?
+    async fn is_network_boot_order_setup(
+        &self,
+        boot_interface: crate::BootInterfaceRef<'_>,
+    ) -> Result<bool, RedfishError> {
+        // Check if Network is first in the boot order
+        let system = self.get_system().await?;
+        let Some(first_boot_id) = system.boot.boot_order.first() else {
+            return Ok(false);
+        };
+        let boot_first = self.get_boot_option(first_boot_id).await?;
+        if boot_first.name != "Network" {
+            return Ok(false);
+        }
+
+        // Check if the specific MAC address is first in the network boot order
+        let mac = crate::resolve_boot_interface_mac(self, boot_interface).await?;
+        let (expected, actual) = self.get_expected_and_actual_first_boot_option(&mac).await?;
+        Ok(expected.is_some() && expected == actual)
+    }
+
+    async fn is_disk_boot_qualified(&self) -> Result<bool, RedfishError> {
+        let model = self.get_system().await?.model.unwrap_or_default();
+        Ok(boot_disk::is_qualified(&model))
+    }
+
+    /// Validated current and pending `BootOrder_BootOrder_*` slots.
+    async fn boot_order_slots(&self) -> Result<(Vec<String>, Vec<String>), RedfishError> {
+        let current_url = format!("Systems/{}/Bios", self.s.system_id());
+        let current = self.bios().await?;
+        let pending_url = format!("Systems/{}/Bios/Pending", self.s.system_id());
+        let (_, pending): (_, HashMap<String, Value>) = self.s.client.get(&pending_url).await?;
+        boot_disk::validated_slots(
+            jsonmap::get_object(&current, "Attributes", &current_url)?,
+            &current_url,
+            jsonmap::get_object(&pending, "Attributes", &pending_url)?,
+            &pending_url,
+        )
+    }
+
     /// Set DPU as first network boot option using OEM NetworkBootOrder path (older firmware).
     /// Boot options are strings like "UEFI: SLOT2 HTTP IPv4 Nvidia Network Adapter - A0:88:C2:08:53:C4"
     async fn set_boot_order_dpu_first_oem(
