@@ -574,22 +574,7 @@ impl Redfish for Bmc {
 
             debug!("Using DPU with mac_address {}", mac_address);
 
-            // Get all boot options
-            let all_boot_options: Vec<BootOption> = match system.boot.boot_options {
-                None => {
-                    return Err(RedfishError::MissingKey {
-                        key: "boot.boot_options".to_string(),
-                        url: system.odata.odata_id.to_string(),
-                    });
-                }
-                Some(boot_options_id) => self
-                    .get_collection(boot_options_id)
-                    .await
-                    .and_then(|t1| t1.try_get::<BootOption>())
-                    .iter()
-                    .flat_map(move |x1| x1.members.clone())
-                    .collect::<Vec<BootOption>>(),
-            };
+            let all_boot_options = self.read_boot_options(&system).await?;
 
             // We should use system_settings.settings_object if it exits for updating boot order
             if let Some(red_settings) = system.redfish_settings {
@@ -846,6 +831,25 @@ impl Bmc {
         Ok(diffs)
     }
 
+    async fn read_boot_options(
+        &self,
+        system: &ComputerSystem,
+    ) -> Result<Vec<BootOption>, RedfishError> {
+        let id = system
+            .boot
+            .boot_options
+            .clone()
+            .ok_or_else(|| RedfishError::MissingKey {
+                key: "boot.boot_options".to_string(),
+                url: system.odata.odata_id.clone(),
+            })?;
+        Ok(self
+            .get_collection(id)
+            .await?
+            .try_get::<BootOption>()?
+            .members)
+    }
+
     async fn get_expected_and_actual_first_boot_option(
         &self,
         boot_interface_mac: &str,
@@ -853,22 +857,7 @@ impl Bmc {
         let system = self.s.get_system().await?;
         let mac_address = boot_interface_mac.replace(':', "").to_uppercase();
 
-        // Get all boot options
-        let all_boot_options: Vec<BootOption> = match system.boot.boot_options {
-            None => {
-                return Err(RedfishError::MissingKey {
-                    key: "boot.boot_options".to_string(),
-                    url: system.odata.odata_id.to_string(),
-                });
-            }
-            Some(boot_options_id) => self
-                .get_collection(boot_options_id)
-                .await
-                .and_then(|t1| t1.try_get::<BootOption>())
-                .iter()
-                .flat_map(move |x1| x1.members.clone())
-                .collect::<Vec<BootOption>>(),
-        };
+        let all_boot_options = self.read_boot_options(&system).await?;
 
         // find the Ipv4 uefihttp boot option available for the mac_address
         let boot_options_for_dpu = all_boot_options

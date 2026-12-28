@@ -68,7 +68,14 @@ async fn client_with_transport(
 }
 
 async fn accounts_client(status: u16, accounts: Value) -> (RedfishStandard, Server) {
-    serve(json!({"Id": "1"}), status, Some(accounts), pool(), None).await
+    serve(
+        json!({"Id": "1"}),
+        status,
+        Some((ACCOUNTS_REQUEST, accounts)),
+        pool(),
+        None,
+    )
+    .await
 }
 
 // Record every complete request and accept the expected writes. The selected
@@ -76,7 +83,7 @@ async fn accounts_client(status: u16, accounts: Value) -> (RedfishStandard, Serv
 async fn serve(
     mut system: Value,
     status: u16,
-    accounts: Option<Value>,
+    collection: Option<(&'static str, Value)>,
     pool: RedfishClientPool,
     truncate_response_to: Option<&'static str>,
 ) -> (RedfishStandard, Server) {
@@ -176,8 +183,10 @@ async fn serve(
                     )
                 } else if first == GET_REQUEST || first == "PATCH /redfish/v1/Systems/1 HTTP/1.1" {
                     (status, system.to_string())
-                } else if let (ACCOUNTS_REQUEST, Some(accounts)) = (first.as_str(), &accounts) {
-                    (status, accounts.to_string())
+                } else if let Some((_, body)) =
+                    collection.as_ref().filter(|(request, _)| first == *request)
+                {
+                    (status, body.to_string())
                 } else if first == "PATCH /redfish/v1/Chassis/SMM_0 HTTP/1.1" {
                     (204, String::new())
                 } else if first == RESET_REQUEST || first == DELETE_REQUEST {
@@ -537,4 +546,74 @@ async fn get_accounts_returns_members_sorted_by_id() {
         .map(|account| account.username)
         .collect();
     assert_eq!(usernames, ["root", "operator"]);
+}
+
+const BOOT_OPTIONS_REQUEST: &str =
+    "GET /redfish/v1/Systems/1/BootOptions?$expand=.($levels=1) HTTP/1.1";
+
+async fn viking(boot_options: Option<Value>) -> (crate::nvidia_viking::Bmc, Server) {
+    let (standard, server) = serve(
+        json!({"Id": "1", "Boot": {"BootOptions": {"@odata.id": "/redfish/v1/Systems/1/BootOptions"}}}),
+        200,
+        boot_options.map(|body| (BOOT_OPTIONS_REQUEST, body)),
+        pool(),
+        None,
+    )
+    .await;
+    (crate::nvidia_viking::Bmc::new(standard).unwrap(), server)
+}
+
+async fn viking_boot_read_errors(response: Option<Value>) -> [RedfishError; 2] {
+    let nic = crate::BootInterfaceRef::Mac("02:00:00:00:00:01".parse().unwrap());
+    let (bmc, mut server) = viking(response).await;
+    let check = bmc.is_boot_order_setup(nic).await;
+    let update = bmc.set_boot_order_dpu_first(nic).await;
+    server.finish().await;
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(line, _)| line == BOOT_OPTIONS_REQUEST)
+            .count(),
+        2
+    );
+    assert!(requests.iter().all(|(line, _)| line.starts_with("GET ")));
+    assert!(
+        check.is_err() && update.is_err(),
+        "check={check:?}, update={update:?}"
+    );
+    [check.unwrap_err(), update.unwrap_err()]
+}
+
+#[tokio::test]
+async fn viking_boot_options_propagate_http_errors() {
+    for error in viking_boot_read_errors(None).await {
+        assert!(error.not_found(), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn viking_boot_options_propagate_collection_errors() {
+    let body = json!({"@odata.type": "#BootOptionCollection.BootOptionCollection"});
+    for error in viking_boot_read_errors(Some(body)).await {
+        assert!(
+            matches!(&error, RedfishError::MissingKey { key, .. } if key == "Members"),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn viking_boot_options_empty_collection_is_a_valid_read() {
+    let (bmc, mut server) = viking(Some(json!({
+        "@odata.id": "/redfish/v1/Systems/1/BootOptions",
+        "@odata.type": "#BootOptionCollection.BootOptionCollection",
+        "Name": "Boot Options", "Members": [], "Members@odata.count": 0
+    })))
+    .await;
+    let nic = crate::BootInterfaceRef::Mac("02:00:00:00:00:01".parse().unwrap());
+    assert!(!bmc.is_boot_order_setup(nic).await.unwrap());
+    assert!(matches!(bmc.set_boot_order_dpu_first(nic).await,
+        Err(RedfishError::GenericError { error }) if error.contains("no IPv4 Uefi Http boot option")));
+    server.finish().await;
 }
