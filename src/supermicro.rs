@@ -963,7 +963,9 @@ impl Bmc {
         add_keys!("IPv6HTTPSupport", EnabledDisabled::Disabled);
         add_keys!("IPv6PXESupport", EnabledDisabled::Disabled);
 
-        // Enable TPM - check current format and use matching enum
+        // Enable TPM - check current format and use matching enum. Some boards
+        // don't report SecurityDeviceSupport (e.g. with no TPM fitted); skip it
+        // there like any other missing attribute.
         let tpm_value = current_attrs
             .iter()
             .find(|(key, _)| {
@@ -972,7 +974,7 @@ impl Bmc {
                     .unwrap_or(key)
                     .starts_with("SecurityDeviceSupport")
             })
-            .and_then(|(_, value)| value.as_str());
+            .map(|(_, value)| value.as_str().unwrap_or_default());
 
         if let Some(val) = tpm_value {
             if val == EnabledDisabled::Enabled.to_string()
@@ -988,10 +990,6 @@ impl Bmc {
                     error: "Unexpected SecurityDeviceSupport value".to_string(),
                 });
             }
-        } else {
-            return Err(RedfishError::GenericError {
-                error: "Missing SecurityDeviceSupport value".to_string(),
-            });
         }
 
         Ok(bios_attrs)
@@ -1680,6 +1678,35 @@ mod tests {
                 ("TXTSupport".to_string(), json!("Enabled")),
             ])
         );
+    }
+
+    #[test]
+    fn machine_setup_skips_tpm_when_security_device_support_is_missing() {
+        let attrs = json!({
+            "IPv4HTTPSupport": "Disabled",
+            "TPMSecurityPolicy": "Disabled"
+        });
+        let changed =
+            Bmc::changed_machine_setup_attrs(attrs.as_object().expect("BIOS attributes object"))
+                .expect("valid BIOS attributes");
+
+        assert_eq!(
+            changed,
+            HashMap::from([("IPv4HTTPSupport".to_string(), json!("Enabled"))])
+        );
+    }
+
+    #[test]
+    fn machine_setup_rejects_a_security_device_support_that_is_not_a_string() {
+        let attrs = json!({
+            "IPv4HTTPSupport": "Disabled",
+            "SecurityDeviceSupport": null
+        });
+
+        assert!(Bmc::changed_machine_setup_attrs(
+            attrs.as_object().expect("BIOS attributes object")
+        )
+        .is_err());
     }
 
     #[test]
