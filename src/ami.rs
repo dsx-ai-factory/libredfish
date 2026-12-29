@@ -956,12 +956,16 @@ impl Bmc {
                     key: "boot.boot_options".to_string(),
                     url: system.odata.odata_id.clone(),
                 })?;
-        let all_boot_options: Vec<BootOption> = self
-            .get_collection(boot_options_id)
-            .await
-            .and_then(|c| c.try_get::<BootOption>())?
-            .members;
-        Ok((system, all_boot_options))
+        let selected_path = format!("Systems/{}/BootOptions", self.s.system_id());
+        let collection = if boot_options_id.odata_id == format!("/redfish/v1/{selected_path}") {
+            crate::boot_collection::read(selected_path.clone(), &selected_path, |url| async move {
+                self.s.client.get(&url).await.map(|(_, body)| body)
+            })
+            .await?
+        } else {
+            self.get_collection(boot_options_id).await?
+        };
+        Ok((system, collection.try_get::<BootOption>()?.members))
     }
 
     async fn boot_order_diffs(
